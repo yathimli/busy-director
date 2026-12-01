@@ -1,0 +1,2243 @@
+---
+title: "Busy Directors: Who Has Them, Do They Matter, and Does the Market Know?"
+subtitle: "ACCT 3112 Final Project"
+author: "Group 11: Tom Leung (3036076639), Matthew Ng (3036076184), James Li (3036075154)"
+date: "1 December 2026"
+output:
+  bookdown::html_document2:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+  bookdown::pdf_document2:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+    latex_engine: xelatex
+  bookdown::word_document2:
+    toc: true
+    number_sections: true
+geometry: "a4paper, margin=2.5cm"
+mainfont: "Times New Roman"
+fontsize: 11pt
+linestretch: 1.25
+header-includes:
+  - \usepackage{float}
+  - \usepackage{booktabs}
+  - \usepackage{amsmath}
+  - \usepackage{tocloft}
+  - \setlength{\cftbeforesecskip}{2pt}
+  - \setlength{\cftparskip}{0pt}
+bibliography: packages.bib
+nocite: '@*'
+---
+
+```{r setup, include=FALSE}
+# Load packages used in the report
+library(tidyverse)
+library(lubridate)
+library(broom)
+library(lmtest)
+library(sandwich)
+library(stargazer)
+library(knitr)
+library(kableExtra)
+library(rsample)
+library(gridExtra)
+
+# Global knitr and plot settings
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 6.5,
+  fig.height = 4,
+  fig.pos = "H",
+  fig.align = "center"
+)
+options(knitr.kable.NA = "")
+theme_set(theme_bw())
+set.seed(3112)
+
+# Winsorise continuous variables at 1% and 99% to limit extreme outliers
+winsor <- function(x, p = 0.01) {
+  lo <- quantile(x, p, na.rm = TRUE)
+  hi <- quantile(x, 1 - p, na.rm = TRUE)
+  x <- ifelse(x < lo, lo, x)
+  x <- ifelse(x > hi, hi, x)
+  return(x)
+}
+
+# Print row counts before/after a join and stop if any key duplicates appear
+check_join <- function(label, n_before, df, key) {
+  n_dup <- sum(duplicated(df[, key]))
+  cat(label, "\n",
+      "  rows before:", n_before, " rows after:", nrow(df),
+      " duplicate keys:", n_dup, "\n")
+  stopifnot(n_dup == 0)
+}
+
+# Small formatting helpers for inline numbers in the text
+fmt <- function(x, digits = 0) {
+  format(round(x, digits), big.mark = ",", nsmall = digits)
+}
+
+pct <- function(x, digits = 1) {
+  paste0(format(round(100 * x, digits), nsmall = digits), "%")
+}
+
+# Format-aware helpers so the same .Rmd knits cleanly to both HTML and PDF
+is_html <- knitr::is_html_output()
+out_fmt <- if (is_html) "html" else "latex"
+
+clean_tex <- function(df) {
+  if (!is_html) return(df)
+  mutate(df, across(where(is.character), ~ {
+    x <- gsub("\\\\_", "_", .x)
+    x <- gsub("\\\\&", "&", x)
+    x <- gsub("\\\\%", "%", x)
+    x
+  }))
+}
+
+style_tbl <- function(k, latex_options = "HOLD_position", font_size = NULL) {
+  if (is_html) {
+    kable_styling(
+      k,
+      bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+      full_width = FALSE,
+      font_size = if (!is.null(font_size)) font_size + 4 else NULL
+    )
+  } else {
+    kable_styling(k, latex_options = latex_options, font_size = font_size)
+  }
+}
+
+render_stargazer <- function(..., title = "", label = "", dep.var.caption = NULL) {
+  if (!is_html) {
+    stargazer(..., type = "latex", title = title, label = label,
+              dep.var.caption = dep.var.caption)
+  } else {
+    cap_clean <- if (!is.null(dep.var.caption)) {
+      gsub("\\\\_", "_", dep.var.caption)
+    } else {
+      NULL
+    }
+    html_lines <- capture.output(
+      stargazer(..., type = "html", title = NULL, dep.var.caption = cap_clean)
+    )
+    html_str <- paste(html_lines, collapse = "\n")
+    caption_tag <- paste0("<caption>(#", label, ") ", title, "</caption>\n")
+    html_str <- sub(
+      "<table([^>]*)>",
+      paste0('<table class="table table-condensed stargazer-table"\\1>\n', caption_tag),
+      html_str
+    )
+    cat("\n", html_str, "\n\n")
+  }
+}
+```
+
+```{css, echo=FALSE}
+table.stargazer-table {
+  margin: 1.5em auto;
+  border-collapse: collapse;
+  font-size: 0.9em;
+  width: auto;
+  max-width: 100%;
+}
+table.stargazer-table caption {
+  caption-side: top;
+  color: #333333;
+  font-weight: 600;
+  text-align: left;
+  margin-bottom: 0.5em;
+}
+table.stargazer-table td, table.stargazer-table th {
+  padding: 3px 8px;
+}
+```
+
+```{r load-data, include=FALSE}
+# Read raw WRDS csv files (keep IDs as text so leading zeros are not dropped)
+iss_raw <- read_csv(
+  "data/iss_directors.csv",
+  col_types = cols(.default = col_character())
+)
+
+comp_raw <- read_csv(
+  "data/compustat_funda.csv",
+  col_types = cols(
+    gvkey = col_character(),
+    datadate = col_date(),
+    conm = col_character(),
+    tic = col_character(),
+    cusip = col_character(),
+    cik = col_character(),
+    .default = col_double()
+  )
+)
+
+crsp_raw <- read_csv(
+  "data/crsp_msf.csv",
+  col_types = cols(
+    date = col_date(),
+    cusip = col_character(),
+    ncusip = col_character(),
+    ticker = col_character(),
+    .default = col_double()
+  )
+)
+
+ccm_raw <- read_csv(
+  "data/ccm_link.csv",
+  col_types = cols(
+    gvkey = col_character(),
+    linktype = col_character(),
+    linkprim = col_character(),
+    linkdt = col_date(),
+    linkenddt = col_character(),
+    .default = col_double()
+  )
+)
+
+msi_raw <- read_csv(
+  "data/crsp_msi.csv",
+  col_types = cols(date = col_date(), vwretd = col_double())
+)
+```
+
+```{r clean-iss, include=FALSE}
+## Clean ISS director-level data
+iss <- iss_raw %>%
+  select(
+    year, company_id, director_detail_id, ticker, cusip, name, meetingdate,
+    indexname, age, dirsince, classification, outside_public_boards,
+    audit_membership, female, employment_ceo, employment_chairman, prititle
+  ) %>%
+  mutate(
+    year = as.numeric(year),
+    meetingdate = as.Date(meetingdate),
+    age = as.numeric(age),
+    dirsince = as.numeric(dirsince),
+    outside_public_boards = as.numeric(outside_public_boards)
+  )
+
+# ISS changed classification labels starting in 2019 (I-NED, NI-NED, Exec)
+iss <- iss %>%
+  mutate(
+    classification = case_when(
+      classification %in% c("I", "I-NED") ~ "I",
+      classification %in% c("L", "NI-NED") ~ "L",
+      classification %in% c("E", "Exec") ~ "E",
+      TRUE ~ NA_character_
+    )
+  )
+
+# Drop obvious data entry errors (> 15 outside public boards)
+n_seats_over15 <- sum(iss$outside_public_boards > 15, na.rm = TRUE)
+iss <- iss %>%
+  mutate(outside_public_boards = ifelse(outside_public_boards > 15, NA, outside_public_boards))
+
+# Remove exact duplicate director records
+n_before <- nrow(iss)
+iss <- iss %>% distinct(company_id, year, director_detail_id, .keep_all = TRUE)
+n_repeat_dir <- n_before - nrow(iss)
+
+# If a firm held more than one meeting in the same year, keep the latest meeting
+iss <- iss %>% mutate(last_meeting = max(meetingdate), .by = c(company_id, year))
+n_early_meeting <- sum(iss$meetingdate != iss$last_meeting)
+iss <- iss %>%
+  filter(meetingdate == last_meeting) %>%
+  select(-last_meeting)
+
+# Create director-level busyness indicators (main cutoff = 2+ outside boards)
+iss <- iss %>%
+  mutate(
+    busy_dir = ifelse(outside_public_boards >= 2, 1, 0),
+    busy1_dir = ifelse(outside_public_boards >= 1, 1, 0),
+    busy3_dir = ifelse(outside_public_boards >= 3, 1, 0),
+    exec_dir = as.numeric(prititle %in% "Executive")
+  )
+
+# Other director characteristics and basic age/tenure cleaning
+iss <- iss %>%
+  mutate(
+    indep = as.numeric(classification %in% "I"),
+    ac_member = as.numeric(!is.na(audit_membership)),
+    female_dir = as.numeric(female %in% "Yes"),
+    is_ceo = as.numeric(employment_ceo %in% "Yes"),
+    is_chair = as.numeric(employment_chairman %in% "Yes"),
+    tenure = year - dirsince,
+    tenure = ifelse(tenure < 0, NA, tenure),
+    age_clean = ifelse(age < 21 | age > 100, NA, age)
+  )
+```
+
+```{r clean-compustat, include=FALSE}
+## Clean Compustat fundamentals
+# Keep positive total assets and the latest datadate if a firm changed fiscal year-end
+comp <- comp_raw %>%
+  filter(!is.na(at), at > 0) %>%
+  mutate(last_dd = max(datadate), .by = c(gvkey, fyear)) %>%
+  filter(datadate == last_dd) %>%
+  select(-last_dd) %>%
+  distinct(gvkey, fyear, .keep_all = TRUE)
+
+# Compute lagged variables and check there is no gap between fiscal years
+comp <- comp %>%
+  arrange(gvkey, fyear) %>%
+  mutate(
+    lag_fyear = lag(fyear),
+    lag_at = lag(at),
+    lag_sale = lag(sale),
+    lag_rect = lag(rect),
+    .by = gvkey
+  ) %>%
+  mutate(
+    lag_ok = !is.na(lag_fyear) & lag_fyear == fyear - 1,
+    lag_at = ifelse(lag_ok, lag_at, NA),
+    lag_sale = ifelse(lag_ok, lag_sale, NA),
+    lag_rect = ifelse(lag_ok, lag_rect, NA)
+  )
+
+# Accounting ratios and modified Jones inputs
+comp <- comp %>%
+  mutate(
+    avg_at = (at + lag_at) / 2,
+    roa = ib / avg_at,
+    mve = csho * prcc_f,
+    tobin_q = (at - ceq + mve) / at,
+    size = log(at),
+    leverage = lt / at,
+    sales_growth = ifelse(lag_sale > 0, sale / lag_sale - 1, NA),
+    loss = as.numeric(ib < 0),
+    sic2 = floor(sich / 100),
+    financial = as.numeric(sich >= 6000 & sich <= 6999),
+    utility = as.numeric(sich >= 4900 & sich <= 4999),
+    ta = (ib - oancf) / lag_at,
+    inv_at = 1 / lag_at,
+    d_rev = ((sale - lag_sale) - (rect - lag_rect)) / lag_at,
+    ppe = ppegt / lag_at,
+    abs_ta = abs(ta)
+  )
+```
+
+```{r clean-crsp, include=FALSE}
+## Clean CRSP monthly stock file
+# Use abs(prc) because CRSP uses negative prices for bid-ask midpoints
+crsp <- crsp_raw %>%
+  distinct(permno, date, .keep_all = TRUE) %>%
+  mutate(
+    me = abs(prc) * shrout / 1000,
+    mindex = year(date) * 12 + month(date)
+  )
+```
+
+```{r clean-ccm, include=FALSE}
+## Clean CCM link table (standard LU/LC and primary links P/C)
+ccm <- ccm_raw %>%
+  filter(
+    linktype %in% c("LU", "LC"),
+    linkprim %in% c("P", "C"),
+    !is.na(lpermno)
+  ) %>%
+  mutate(linkenddt = as.Date(ifelse(is.na(linkenddt), "2099-12-31", linkenddt))) %>%
+  select(gvkey, lpermno, linktype, linkprim, linkdt, linkenddt)
+```
+
+```{r agg-board, include=FALSE}
+## Collapse director-level data to one row per firm-year
+board <- iss %>%
+  mutate(
+    busy_indep = ifelse(indep == 1, busy_dir, NA),
+    seats_indep = ifelse(indep == 1, outside_public_boards, NA),
+    busy_ac = ifelse(ac_member == 1, busy_dir, NA)
+  ) %>%
+  summarize(
+    board_size = n(),
+    n_indep = sum(indep),
+    n_indep_known = sum(!is.na(busy_indep)),
+    pct_busy = mean(busy_indep, na.rm = TRUE),
+    avg_seats = mean(seats_indep, na.rm = TRUE),
+    pct_busy1 = mean(ifelse(indep == 1, busy1_dir, NA), na.rm = TRUE),
+    pct_busy3 = mean(ifelse(indep == 1, busy3_dir, NA), na.rm = TRUE),
+    n_busy_indep = sum(busy_indep, na.rm = TRUE),
+    n_busy_exec = sum(busy_indep == 1 & exec_dir == 1, na.rm = TRUE),
+    pct_exec_indep = mean(ifelse(indep == 1, exec_dir, NA), na.rm = TRUE),
+    n_ac_known = sum(!is.na(busy_ac)),
+    ac_pct_busy = mean(busy_ac, na.rm = TRUE),
+    ceo_chair = max(is_ceo * is_chair * (classification %in% "E")),
+    avg_tenure = mean(tenure, na.rm = TRUE),
+    avg_age = mean(age_clean, na.rm = TRUE),
+    pct_female = mean(female_dir),
+    meetingdate = max(meetingdate),
+    cusip = cusip[1],
+    ticker = ticker[1],
+    name = name[1],
+    indexname = indexname[1],
+    .by = c(company_id, year)
+  ) %>%
+  mutate(
+    pct_indep = n_indep / board_size,
+    pct_busy = ifelse(n_indep_known == 0, NA, pct_busy),
+    avg_seats = ifelse(n_indep_known == 0, NA, avg_seats),
+    pct_busy1 = ifelse(n_indep_known == 0, NA, pct_busy1),
+    pct_busy3 = ifelse(n_indep_known == 0, NA, pct_busy3),
+    exec_share = ifelse(n_busy_indep > 0, n_busy_exec / n_busy_indep, 0),
+    any_busy_exec = as.numeric(n_busy_exec > 0),
+    pct_busy_exec = ifelse(n_indep_known == 0, NA, n_busy_exec / n_indep_known),
+    pct_busy_other = pct_busy - pct_busy_exec,
+    ac_pct_busy = ifelse(n_ac_known == 0, NA, ac_pct_busy),
+    busy_board = ifelse(pct_busy >= 0.5, 1, 0),
+    # Cut 9-digit ISS cusip down to 8 digits to match CRSP
+    cusip8 = gsub(".$", "", cusip),
+    midx = year(meetingdate) * 12 + month(meetingdate)
+  )
+
+check_join("Directors collapsed to firm-years", nrow(iss), board, c("company_id", "year"))
+```
+
+```{r link-cusip-permno, include=FALSE}
+## Step 1: Link ISS firm-years to CRSP permno using historical ncusip
+# Drop any ncusip that maps to more than one permno to avoid wrong matches
+crsp_ncusip <- crsp %>%
+  filter(!is.na(ncusip)) %>%
+  distinct(permno, ncusip)
+amb_ncusip <- crsp_ncusip %>%
+  summarize(n = n(), .by = ncusip) %>%
+  filter(n > 1)
+link_ncusip <- anti_join(crsp_ncusip, amb_ncusip, by = "ncusip")
+
+n_before <- nrow(board)
+board_l <- left_join(board, link_ncusip, by = c("cusip8" = "ncusip"))
+check_join("Joined to permno by ncusip", n_before, board_l, c("company_id", "year"))
+
+## Step 2: Fallback using CRSP header cusip for unmatched rows
+crsp_hdr <- crsp %>%
+  distinct(permno, cusip)
+amb_hdr <- crsp_hdr %>%
+  summarize(n = n(), .by = cusip) %>%
+  filter(n > 1)
+link_hdr <- anti_join(crsp_hdr, amb_hdr, by = "cusip") %>%
+  mutate(permno_hdr = permno, cusip_hdr = cusip) %>%
+  select(permno_hdr, cusip_hdr)
+
+n_before <- nrow(board_l)
+board_l <- left_join(board_l, link_hdr, by = c("cusip8" = "cusip_hdr")) %>%
+  mutate(
+    permno_source = case_when(
+      !is.na(permno) ~ "ncusip",
+      !is.na(permno_hdr) ~ "header cusip",
+      TRUE ~ "none"
+    ),
+    permno = ifelse(is.na(permno), permno_hdr, permno)
+  ) %>%
+  select(-permno_hdr)
+check_join("Fallback 1: header cusip", n_before, board_l, c("company_id", "year"))
+
+## Step 3: Fallback using ticker in the meeting month (mainly helps in 2007)
+crsp_tic <- crsp %>%
+  filter(!is.na(ticker)) %>%
+  distinct(permno, ticker, mindex)
+amb_tic <- crsp_tic %>%
+  summarize(n = n(), .by = c(ticker, mindex)) %>%
+  filter(n > 1)
+link_tic <- anti_join(crsp_tic, amb_tic, by = c("ticker", "mindex")) %>%
+  mutate(permno_tic = permno) %>%
+  select(ticker, mindex, permno_tic)
+
+n_before <- nrow(board_l)
+board_l <- left_join(board_l, link_tic, by = c("ticker" = "ticker", "midx" = "mindex")) %>%
+  mutate(
+    permno_source = ifelse(is.na(permno) & !is.na(permno_tic), "ticker", permno_source),
+    permno = ifelse(is.na(permno), permno_tic, permno)
+  ) %>%
+  select(-permno_tic)
+check_join("Fallback 2: ticker in the meeting month", n_before, board_l, c("company_id", "year"))
+```
+
+```{r link-permno-gvkey, include=FALSE}
+## Attach Compustat gvkey via CCM link table valid on meeting date
+cand <- board_l %>%
+  filter(!is.na(permno)) %>%
+  select(company_id, year, permno, meetingdate) %>%
+  inner_join(ccm, by = c("permno" = "lpermno"))
+
+gv <- cand %>%
+  filter(linkdt <= meetingdate, meetingdate <= linkenddt) %>%
+  arrange(company_id, year, desc(linkprim)) %>%
+  distinct(company_id, year, .keep_all = TRUE) %>%
+  select(company_id, year, gvkey)
+
+n_before <- nrow(board_l)
+board_g <- left_join(board_l, gv, by = c("company_id", "year"))
+check_join("CCM gvkey attached", n_before, board_g, c("company_id", "year"))
+
+# Fallback: direct match on Compustat 9-digit cusip for remaining rows
+comp_cusip <- comp_raw %>%
+  filter(!is.na(cusip)) %>%
+  distinct(gvkey, cusip)
+amb_comp <- comp_cusip %>%
+  summarize(n = n(), .by = cusip) %>%
+  filter(n > 1)
+link_comp <- anti_join(comp_cusip, amb_comp, by = "cusip") %>%
+  mutate(gvkey_direct = gvkey) %>%
+  select(cusip, gvkey_direct)
+
+n_before <- nrow(board_g)
+board_g <- left_join(board_g, link_comp, by = "cusip") %>%
+  mutate(
+    gvkey_source = case_when(
+      !is.na(gvkey) ~ "CCM",
+      !is.na(gvkey_direct) ~ "Compustat cusip",
+      TRUE ~ "none"
+    ),
+    gvkey = ifelse(is.na(gvkey), gvkey_direct, gvkey)
+  )
+check_join("Fallback: Compustat cusip", n_before, board_g, c("company_id", "year"))
+```
+
+```{r check-links, include=FALSE}
+# Inspect unlinked ISS records with anti_join
+unlinked <- anti_join(board, filter(board_g, !is.na(gvkey)), by = c("company_id", "year"))
+head(select(unlinked, year, name, ticker, cusip), 20)
+
+# If two ISS company_ids map to the same gvkey in a year, keep the later meeting
+board_g <- bind_rows(
+  board_g %>%
+    filter(!is.na(gvkey)) %>%
+    slice_max(meetingdate, n = 1, with_ties = FALSE, by = c(gvkey, year)),
+  board_g %>%
+    filter(is.na(gvkey))
+)
+```
+
+```{r jones-model, include=FALSE}
+## Estimate modified Jones model by 2-digit SIC and fiscal year
+# Require non-financial/non-utility firms and at least 15 firms per industry-year
+jones_in <- comp %>%
+  filter(
+    !is.na(sich), financial == 0, utility == 0,
+    !is.na(ta), !is.na(inv_at), !is.na(d_rev), !is.na(ppe)
+  ) %>%
+  select(gvkey, fyear, sic2, ta, inv_at, d_rev, ppe) %>%
+  mutate(across(c(ta, inv_at, d_rev, ppe), winsor), .by = fyear) %>%
+  mutate(n_group = n(), .by = c(sic2, fyear)) %>%
+  filter(n_group >= 15)
+
+# Run one OLS regression per industry-year using nest() and map()
+jones_fit <- jones_in %>%
+  group_by(sic2, fyear) %>%
+  nest() %>%
+  mutate(
+    reg = map(data, ~ lm(ta ~ inv_at + d_rev + ppe, data = .)),
+    da = map(reg, resid),
+    tidied = map(reg, tidy),
+    r2 = map_dbl(reg, ~ summary(.)$r.squared)
+  )
+
+jones_res <- jones_fit %>%
+  select(sic2, fyear, data, da) %>%
+  unnest(c(data, da)) %>%
+  ungroup() %>%
+  select(gvkey, fyear, da)
+
+# Save summary of first-stage Jones regressions for Table in Section 5.2
+jones_coef <- jones_fit %>%
+  select(sic2, fyear, tidied) %>%
+  unnest(tidied) %>%
+  ungroup() %>%
+  group_by(term) %>%
+  summarize(
+    groups = n(),
+    mean_estimate = mean(estimate, na.rm = TRUE),
+    median_estimate = median(estimate, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+jones_r2 <- jones_fit %>%
+  ungroup() %>%
+  summarize(
+    groups = n(),
+    mean_r2 = mean(r2),
+    median_r2 = median(r2),
+    mean_firms = mean(map_dbl(data, nrow))
+  )
+
+# Merge discretionary accruals back into Compustat and compute lagged outcomes
+n_before <- nrow(comp)
+comp <- left_join(comp, jones_res, by = c("gvkey", "fyear")) %>%
+  mutate(abs_da = abs(da))
+check_join("Jones residuals attached to Compustat", n_before, comp, c("gvkey", "fyear"))
+
+comp <- comp %>%
+  arrange(gvkey, fyear) %>%
+  mutate(
+    lag_roa = lag(roa),
+    lag_tobin_q = lag(tobin_q),
+    lag_abs_da = lag(abs_da),
+    lag_size = lag(size),
+    lag_leverage = lag(leverage),
+    lag_abs_ta = lag(abs_ta),
+    .by = gvkey
+  ) %>%
+  mutate(
+    across(
+      c(lag_roa, lag_tobin_q, lag_abs_da, lag_size, lag_leverage, lag_abs_ta),
+      ~ ifelse(lag_ok, .x, NA)
+    )
+  )
+```
+
+```{r merge-fundamentals, include=FALSE}
+## Match each annual meeting to the first Compustat fiscal year ending after it
+comp_keep <- comp %>%
+  select(
+    gvkey, datadate, fyear, sich, sic2, financial, utility,
+    at, lt, ceq, ib, oancf, sale, csho, prcc_f,
+    roa, mve, tobin_q, size, leverage, sales_growth, loss,
+    ta, abs_ta, da, abs_da,
+    lag_roa, lag_tobin_q, lag_abs_da, lag_size, lag_leverage, lag_abs_ta
+  )
+
+firm_keys <- board_g %>%
+  filter(!is.na(gvkey)) %>%
+  select(company_id, year, gvkey, meetingdate, midx)
+
+fund <- firm_keys %>%
+  inner_join(comp_keep, by = "gvkey") %>%
+  filter(datadate > meetingdate, datadate <= meetingdate + 366) %>%
+  slice_min(datadate, n = 1, with_ties = FALSE, by = c(company_id, year)) %>%
+  slice_max(meetingdate, n = 1, with_ties = FALSE, by = c(gvkey, datadate)) %>%
+  select(-gvkey, -meetingdate, -midx)
+
+n_before <- nrow(board_g)
+panel_all <- left_join(board_g, fund, by = c("company_id", "year"))
+check_join("Fiscal year attached", n_before, panel_all, c("company_id", "year"))
+
+# Lagged book-to-market for H4: fiscal year-end at least 4 months before meeting
+btm <- firm_keys %>%
+  inner_join(select(comp_keep, gvkey, datadate, ceq, mve), by = "gvkey") %>%
+  mutate(dd_index = year(datadate) * 12 + month(datadate)) %>%
+  filter(dd_index <= midx - 4) %>%
+  slice_max(datadate, n = 1, with_ties = FALSE, by = c(company_id, year)) %>%
+  mutate(btm_lag = ifelse(ceq > 0 & mve > 0, ceq / mve, NA)) %>%
+  select(company_id, year, btm_lag)
+
+n_before <- nrow(panel_all)
+panel_all <- left_join(panel_all, btm, by = c("company_id", "year"))
+check_join("Lagged book-to-market attached", n_before, panel_all, c("company_id", "year"))
+```
+
+```{r market-return, include=FALSE}
+# Monthly CRSP value-weighted market return
+mkt <- msi_raw %>%
+  mutate(mindex = year(date) * 12 + month(date)) %>%
+  select(mindex, vwretd)
+```
+
+```{r event-returns, include=FALSE}
+## Compute 12-month post-meeting market-adjusted returns and prior momentum
+ev_keys <- panel_all %>%
+  filter(!is.na(permno)) %>%
+  select(company_id, year, permno, midx)
+
+ev_all <- ev_keys %>%
+  inner_join(select(crsp, permno, mindex, ret), by = "permno") %>%
+  filter(!is.na(ret))
+
+# 12 months strictly after the meeting month
+ev_win <- ev_all %>%
+  filter(mindex > midx, mindex <= midx + 12) %>%
+  left_join(mkt, by = "mindex")
+
+ev_ret <- ev_win %>%
+  summarize(
+    bhr12 = prod(1 + ret) - 1,
+    mkt_bhr12 = prod(1 + vwretd) - 1,
+    n_months = n(),
+    .by = c(company_id, year)
+  ) %>%
+  mutate(bhar12 = bhr12 - mkt_bhr12)
+
+# Prior 12-month return up to and including the meeting month
+ev_mom <- ev_all %>%
+  filter(mindex > midx - 12, mindex <= midx) %>%
+  summarize(
+    mom12 = prod(1 + ret) - 1,
+    n_mom = n(),
+    .by = c(company_id, year)
+  )
+
+# Market equity at end of meeting month
+ev_me <- crsp %>%
+  mutate(log_me = ifelse(me > 0, log(me), NA)) %>%
+  select(permno, mindex, log_me, shrcd, exchcd)
+
+n_before <- nrow(panel_all)
+panel_all <- panel_all %>%
+  left_join(ev_ret, by = c("company_id", "year")) %>%
+  left_join(ev_mom, by = c("company_id", "year")) %>%
+  left_join(ev_me, by = c("permno" = "permno", "midx" = "mindex"))
+check_join("Returns and market value attached", n_before, panel_all, c("company_id", "year"))
+```
+
+```{r apply-filters, include=FALSE}
+## Define sample filter flags and record firm-year counts at each step
+panel_all <- panel_all %>%
+  mutate(
+    step1 = !is.na(meetingdate) & !is.na(pct_busy),
+    step2 = step1 & !is.na(gvkey),
+    step3 = step2 & !is.na(datadate),
+    step4 = step3 & !is.na(sich) & financial == 0 & utility == 0,
+    s_h1 = step4 & !is.na(lag_size) & !is.na(lag_roa) & !is.na(lag_leverage),
+    s_h2p = step4 & !is.na(roa) & !is.na(tobin_q) & !is.na(size) &
+      !is.na(leverage) & !is.na(sales_growth) & !is.na(pct_indep) &
+      !is.na(ceo_chair) & !is.na(avg_tenure) & !is.na(lag_roa) & !is.na(lag_tobin_q),
+    s_h2a = step4 & !is.na(abs_da) & !is.na(size) & !is.na(leverage) &
+      !is.na(roa) & !is.na(sales_growth) & !is.na(loss) & !is.na(pct_indep) &
+      !is.na(lag_abs_da),
+    # End H4 in 2023 so every meeting has a full 12-month window before CRSP ends in Dec 2024
+    s_h4 = s_h1 & year <= 2023 & shrcd %in% c(10, 11) & !is.na(bhar12) &
+      !is.na(log_me) & !is.na(btm_lag) & !is.na(mom12)
+  )
+
+# Track which H4 observations have at least one earlier year and an industry seen before
+h1_min_yr <- min(panel_all$year[panel_all$s_h1], na.rm = TRUE)
+sic_first_yr <- panel_all %>%
+  filter(s_h1) %>%
+  summarize(first_sic_yr = min(year), .by = sic2)
+
+s_h4u_flag <- panel_all %>%
+  select(company_id, year, s_h4, sic2) %>%
+  left_join(sic_first_yr, by = "sic2") %>%
+  mutate(s_h4u = s_h4 & year > h1_min_yr & !is.na(first_sic_yr) & first_sic_yr < year) %>%
+  pull(s_h4u)
+
+sample_steps <- tibble(
+  step = c(
+    "ISS firm-years",
+    "1. Meeting date and at least one independent director with known seats",
+    "2. Linked to a gvkey",
+    "3. Compustat fiscal year after the meeting, total assets > 0",
+    "4. Not a financial firm or utility, SIC code known (base sample)",
+    "H1 sample (which firms have busier boards)",
+    "H2 and H3 sample: ROA and Tobin's Q",
+    "H2 and H3 sample: discretionary accruals",
+    "H4 candidate sample: returns (meetings up to 2023)",
+    paste0("H4 estimation sample: unexpected busyness (meetings ", h1_min_yr + 1, " to 2023)")
+  ),
+  firm_years = c(
+    nrow(panel_all),
+    sum(panel_all$step1),
+    sum(panel_all$step2),
+    sum(panel_all$step3),
+    sum(panel_all$step4, na.rm = TRUE),
+    sum(panel_all$s_h1, na.rm = TRUE),
+    sum(panel_all$s_h2p, na.rm = TRUE),
+    sum(panel_all$s_h2a, na.rm = TRUE),
+    sum(panel_all$s_h4, na.rm = TRUE),
+    sum(s_h4u_flag, na.rm = TRUE)
+  )
+)
+```
+
+```{r winsorise, include=FALSE}
+# Keep base sample and winsorise continuous accounting/return variables by fiscal year
+# Save unwinsorised outcomes too (especially bhar12_raw for H4 portfolios)
+panel <- panel_all %>%
+  filter(step4) %>%
+  mutate(
+    roa_raw = roa,
+    tobin_q_raw = tobin_q,
+    abs_da_raw = abs_da,
+    bhar12_raw = bhar12
+  ) %>%
+  mutate(
+    across(
+      c(roa, tobin_q, leverage, sales_growth, abs_da, abs_ta,
+        bhar12, mom12, btm_lag,
+        lag_roa, lag_tobin_q, lag_abs_da, lag_leverage, lag_abs_ta),
+      winsor
+    ),
+    .by = fyear
+  )
+```
+
+```{r save-panel, include=FALSE}
+# Keep final columns and save cleaned panel + sample table
+panel <- panel %>%
+  select(
+    company_id, year, gvkey, permno, name, ticker, indexname,
+    meetingdate, datadate, fyear, sich, sic2,
+    board_size, n_indep, pct_indep, pct_busy, busy_board, avg_seats, ac_pct_busy,
+    pct_busy1, pct_busy3, pct_exec_indep, n_busy_indep, n_busy_exec,
+    exec_share, any_busy_exec, pct_busy_exec, pct_busy_other,
+    ceo_chair, avg_tenure, avg_age, pct_female,
+    at, size, leverage, sales_growth, loss, roa, tobin_q, mve,
+    ta, abs_ta, da, abs_da,
+    lag_roa, lag_tobin_q, lag_abs_da, lag_size, lag_leverage, lag_abs_ta,
+    bhr12, mkt_bhr12, bhar12, n_months, mom12, log_me, btm_lag, shrcd, exchcd,
+    roa_raw, tobin_q_raw, abs_da_raw, bhar12_raw,
+    s_h1, s_h2p, s_h2a, s_h4
+  )
+
+write_csv(panel, "data/panel_firmyear.csv")
+write_csv(sample_steps, "data/sample_steps.csv")
+```
+
+```{r report-options, include=FALSE}
+# Subsets for each hypothesis
+h1 <- filter(panel, s_h1)
+h2p <- filter(panel, s_h2p)
+h2a <- filter(panel, s_h2a)
+h4 <- filter(panel, s_h4)
+
+# Reusable control strings for H3 and robustness regressions
+ctrl_perf <- "size + leverage + sales_growth + log(board_size) + pct_indep + ceo_chair + avg_tenure"
+ctrl_da <- "size + leverage + roa + sales_growth + loss + log(board_size) + pct_indep"
+dummy_fy <- "factor(sic2) + factor(fyear)"
+
+# Helper to pull one coefficient row out of an lm() model for summary tables
+coef_row <- function(model, term_name, check, outcome) {
+  out <- tidy(model, conf.int = TRUE) %>%
+    filter(term == term_name) %>%
+    mutate(
+      check = check,
+      outcome = outcome,
+      n = length(resid(model))
+    ) %>%
+    select(check, outcome, term, estimate, conf.low, conf.high, p.value, n)
+  return(out)
+}
+
+# Basic sample counts for inline text
+n_base_fy <- nrow(panel)
+n_base_firms <- n_distinct(panel$gvkey)
+yr_min <- min(panel$year)
+yr_max <- max(panel$year)
+```
+
+\newpage
+
+# Abstract {-}
+
+Independent directors who sit on several public company boards may be too stretched to monitor management well, or they may hold many seats because they are good at the job. This report examines which view fits large US firms. Using ISS Directors, Compustat and CRSP data for `r fmt(n_base_fy)` firm-years of `r fmt(n_base_firms)` S&P 1500 firms with annual meetings from `r yr_min` to `r yr_max`, we call an independent director busy if he or she holds two or more outside public board seats, and we measure board busyness as the share of independent directors who are busy. Overall, the results show that larger firms have busier boards, while firms with higher ROA in the previous year have slightly less busy boards. After controlling for firm size, board structure and last year's outcome, busier boards have a slightly higher Tobin's Q in the fiscal year ending after the meeting, with no difference in ROA or earnings quality. The Q result is small and is not significant in every check (firm averages, meetings from 2020 onwards and a three-seat cut-off), so it gives only partial support to the view that busy directors bring expertise. The results do not change when the busy directors also hold full-time executive jobs. Firms with unexpectedly busy boards earn slightly lower returns over the 12 months after the meeting, but the difference is significant only at the 10% level, so we find no evidence that the market underprices board busyness or that busyness is a useful trading signal.
+
+\newpage
+
+# Introduction
+
+Many independent directors sit on more than one public company board, and there are two ways to look at this. Each extra seat leaves less time for each company, so a busy director may monitor management less closely. But directors may also collect seats because other boards value their experience and contacts. Field, Lowry and Mkrtchyan (2013), for example, find that busy boards add value in newly public firms, which need advice more than close monitoring. Past studies support both views, and the results depend heavily on the sample and method used (Cashman, Gillan and Jun, 2012).
+
+The question also matters to regulators. In June 2024, Hong Kong Exchanges and Clearing Limited (HKEX) proposed limiting independent non-executive directors to six Hong Kong-listed directorships so that they have enough time for each company. The proposal pointed to cases such as former Legislative Council member Shek Lai Him, who held about 16 listed directorships (Yiu, 2024a). The rule was confirmed in December 2024 and took effect on 1 July 2025, with existing directors given until 2028 to comply (HKEX, 2024). The Chamber of Hong Kong Listed Companies opposed it, and its chief executive, Mike Wong Ming-wai, argued that a hard cap would not make boards more effective (Yiu, 2024b). Mainland China limits independent directors to three domestically listed companies (CSRC, 2023), while the UK and Singapore rely on corporate governance codes rather than hard caps (FRC, 2024; MAS, 2018). The NYSE has no formal limit on board seats, but many US companies now set their own: the share of S&P 500 firms with an overboarding policy rose from 68% in 2020 to 86% in 2025 (Tonello, 2025).
+
+This report aims to answer three questions about the independant directors of large US companies. First, which firms have busier boards? If busy directors choose large or successful firms, we need to know this before looking at outcomes. Second, is board busyness linked to better or worse profitability, market value and earnings quality in the year after the annual meeting, and is the link different when the busy directors also hold full-time executive jobs and so have the least spare time? Third, does the stock market already price board busyness, or do returns after the meeting differ in a way an investor could use?
+
+We combine three databases from WRDS: ISS Directors for board composition, Compustat for accounting data and CRSP for stock returns. After removing financial firms and utilities, the base sample has `r fmt(n_base_fy)` firm-years of S&P 1500 firms with annual meetings from `r yr_min` to `r yr_max`. Following Fich and Shivdasani (2006), a director is busy if he or she holds two or more outside public board seats (three or more boards in total), and board busyness is the share of a firm's independent directors who are busy.
+
+The order in which we measure things follows the order of events. Firm traits that might attract busy directors come from the fiscal year before the annual meeting, busyness is measured at the meeting, and performance and accruals come from the first fiscal year that ends after the meeting. For a firm with a spring meeting and a December year-end, that fiscal year has already started when the meeting is held. In the returns test, unexpected busyness for each year is estimated from earlier years only, so the test uses no information that an investor would not have had at the time.
+
+Our results show that busy directors sit mostly on the boards of large firms, while past ROA is slightly negatively related to busyness. After controlling for firm size, board structure and outcomes in the previous year, busier boards have a slightly higher Tobin's Q in the fiscal year ending after the meeting, though this result is not significant in every robustness check. ROA and discretionary accruals are no worse, and the results do not change when the busy directors also hold full-time executive jobs. In the returns test, raw busyness does not predict later stock returns, and unexpectedly high busyness is followed by slightly lower returns that are significant only at the 10% level. For large US firms from 2007 to 2024, we find no evidence that busy directors weaken boards.
+
+\newpage
+
+# Literature review and hypothesis development
+
+## Two views of busy directors
+
+Under the monitoring view, sitting on many boards hurts firm performance. Directors only have limited time, so each extra seat leaves less attention for monitoring management. Fich and Shivdasani (2006) give well-known evidence for this view. In US industrial firms from 1989 to 1995, companies where most outside directors hold three or more directorships have lower market-to-book ratios and weaker profitability, and their CEOs are less likely to be replaced after poor performance. Lee and Lok (2020) find similar results in Asia: busy boards in Malaysia, Singapore, the Philippines and Thailand are associated with lower operating profitability and lower market-to-book ratios.
+
+The expertise view sees multiple directorships as a sign of a good director. Fama and Jensen (1983) argue that outside directors want to build a reputation as skilled decision makers, and directors with a good reputation are rewarded with more board seats. In line with this, Ferris, Jagannathan and Pritchard (2003) find that directors of larger and better-performing firms gain more seats. They also find no sign that busy directors avoid committee work or face more securities fraud suits, so they argue against limiting the number of seats. Field, Lowry and Mkrtchyan (2013) separate monitoring from advising. Busy directors may monitor less closely, but their experience and contacts make them useful advisers. They find that busy boards add value in newly public companies and in all but the most established firms, with the smallest benefit among Forbes 500 firms, where monitoring matters more than advice. In a recent theoretical model, Ramchandani and Lilge (2025) describe a related trade-off: busy boards leave more decisions to the CEO, while less busy boards keep tighter control but give the CEO a stronger reason to misreport.
+
+Since the S&P 1500 is made up of large, established companies, Field et al. (2013) suggest that monitoring concerns should matter more in our sample than among younger firms. At the same time, Cashman et al. (2012) show that earlier studies disagree mainly because they use different samples and methods, and their own tests point to a negative relation overall. Because of this, we test several definitions of busyness and run multiple checks instead of relying on one model.
+
+## Which firms have busier boards (H1)
+
+Ferris et al. (2003) find that directors are more likely to join the boards of large and well-performing companies, and Fahlenbrach, Low and Stulz (2010) find that sitting CEOs are more likely to join the boards of large, established companies. This fits the reputation view. A seat on a well-known company's board makes a director more visible, and strong performance lowers the risk to the director's reputation. We therefore expect larger firms and firms with higher recent accounting profits to have a larger share of busy independent directors. Both firm characteristics are measured in the fiscal year ending before the annual meeting, because this is the information directors have when deciding whether to join or stay on a board.
+
+**H1a.** Larger firms have a higher share of busy independent directors.
+
+**H1b.** Firms with better performance (higher return on assets) in the previous fiscal year have a higher share of busy independent directors.
+
+Testing H1 matters for the rest of the report in two ways. If H1b is true, a positive link between busyness and later performance could simply reflect directors choosing firms that were already doing well, which is why H2 controls for last year's outcome. The H1 regression also gives us an estimate of how busy a board is expected to be given the firm's characteristics, which H4 uses to separate expected from unexpected busyness.
+
+## Busyness, performance and earnings quality (H2)
+
+The two views make opposite predictions, so H2 is two-sided. Under the monitoring view, boards with more busy independent directors monitor management less closely. This should lead to lower profitability (return on assets), lower market value relative to assets (Tobin's Q) and lower earnings quality. Under the expertise view, busy directors bring advice and contacts, so the signs are reversed.
+
+In this report, earnings quality is measured by discretionary accruals from the modified Jones model (Jones, 1991; Dechow, Sloan and Sweeney, 1995). The model explains a firm's accruals using its change in revenue less the change in receivables and its fixed assets. The part that the model cannot explain, taken in absolute value, shows how far reported earnings differ from what the firm's activity would predict. A board that monitors less closely may also pay less attention to financial reporting, so the monitoring view predicts larger absolute discretionary accruals. However, Ferris et al. (2003) find no sign that busy directors avoid committee work, so this prediction may not be true.
+
+**H2a (monitoring).** Firms with a higher share of busy independent directors have lower ROA and Tobin's Q and larger absolute discretionary accruals in the fiscal year ending after the meeting.
+
+**H2b (expertise).** Firms with a higher share of busy independent directors have higher ROA and Tobin's Q and smaller absolute discretionary accruals in the fiscal year ending after the meeting.
+
+Reverse causality is a concern when interpreting H2, because H1b suggests that strong performance may attract busy directors. To reduce this problem, busyness is measured at the annual meeting, while outcomes come from the first fiscal year ending after it. Each main regression also controls for last year's value of the outcome, so firms are compared with others that started from a similar level. Even with these controls, our results show associations rather than causal effects.
+
+## Time constraints and busy executive directors (H3)
+
+If busyness weakens monitoring because directors have limited time, the problem should be worst for directors who have the least spare time. A director whose main job is running a company has much less time than a retired executive. Under this time-constraint view, having full-time executives among a board's busy independent directors should lower performance and earnings quality compared with other busy directors. This would make a negative H2 relation more negative, or reduce a positive one. Under the opposite active-expertise view, current executives bring up-to-date business knowledge, which could strengthen the expertise relation in H2b: higher ROA and Tobin's Q and smaller absolute discretionary accruals. Fahlenbrach et al. (2010) find that, apart from a fall in operating performance after interlocked appointments, outside CEO directors have no effect on the operating performance of the firms that appoint them.
+
+**H3.** The relation between board busyness and the outcomes in H2 is different when a larger share of the busy independent directors have an executive job as their main occupation. Under the time-constraint view, outcomes are worse (more negative for ROA and Tobin's Q, and larger for absolute discretionary accruals). Under the active-expertise view, outcomes are better (higher ROA and Tobin's Q, and smaller absolute discretionary accruals).
+
+Each director's occupation comes from the ISS primary title. ISS renamed several of its occupation categories during the sample period, such as retired and professional directors, so we only use the "Executive" category, which stays the same across years. Section \@ref(results-h3) shows how common busy executive directors are before testing H3.
+
+## Market pricing (H4)
+
+If investors fully understand how busyness affects future performance, share prices should adjust once the board's composition is known, and returns after the annual meeting should not differ with busyness. If investors only partly react, firms with unexpectedly high board busyness should earn returns in the same direction as the H2 performance relation. On the other hand, if any advisory benefit is already reflected in a higher Tobin's Q without a matching rise in ROA, later returns should not be positive. Fich and Shivdasani (2006) find negative abnormal returns at other firms when a director becomes busy by taking an extra seat, which shows that the market reacts to the news when it is announced. H4 asks whether investors could still earn anything over the following year.
+
+We test unexpected busyness instead of raw busyness. The expected part of busyness depends on firm size and past performance (H1), and both are already known to be related to returns. The unexpected part is the busyness that a firm's size, profitability, leverage, board size and industry cannot explain.
+
+**H4.** Unexpected board busyness predicts the 12-month market-adjusted stock return after the annual meeting, in the direction found in H2. If the market already prices busyness, returns do not differ.
+
+For H4, unexpected busyness in each year is estimated only from earlier years' data, and firms are then sorted into five groups at the meeting date.
+
+## Summary of the hypotheses
+
+```{r tab-hypotheses}
+tab_hyp <- tribble(
+  ~Hypothesis, ~Statement, ~`Main test`, ~`Expected sign`,
+  "H1a", "Larger firms have a higher share of busy independent directors", "pct\\_busy on lagged size, ROA and leverage and log board size, with industry and year dummies (also lagged size alone)", "+",
+  "H1b", "Firms with better past performance have a higher share of busy independent directors", "pct\\_busy on lagged size, ROA and leverage and log board size, with industry and year dummies (also lagged ROA alone)", "+",
+  "H2a", "Higher board busyness goes with worse performance and earnings quality (monitoring)", "ROA, Tobin's Q, absolute discretionary accruals on pct\\_busy, with lagged outcome", "$-$, $-$, $+$",
+  "H2b", "Higher board busyness goes with better performance and earnings quality (expertise)", "As H2a", "$+$, $+$, $-$",
+  "H3", "Outcomes differ when busy directors are executives (time constraint vs. active expertise)", "Interaction of pct\\_busy with exec\\_share and any\\_busy\\_exec", "$-$, $-$, $+$ (time constraint); $+$, $+$, $-$ (active expertise)",
+  "H4", "Unexpected busyness predicts returns in the direction of H2", "Five groups of unexpected busyness each year; t-test of the yearly group 1 minus group 5 return (least minus most unexpectedly busy)", "Opposite sign to the H2 relation with ROA and Tobin's Q, or zero if priced"
+)
+
+kable(clean_tex(tab_hyp), format = out_fmt, booktabs = TRUE, linesep = "", escape = FALSE,
+      caption = "The hypotheses, how each is tested and the sign each predicts.") %>%
+  style_tbl(latex_options = "HOLD_position", font_size = 9) %>%
+  column_spec(2, width = "4.5cm") %>%
+  column_spec(3, width = "4.9cm") %>%
+  column_spec(4, width = "2.8cm")
+```
+
+\newpage
+
+# Data and methodology
+
+## Data sources
+
+All data are taken from WRDS. They were downloaded with a separate R script, which connects to WRDS from R and saves each raw table as a CSV file in the `data/` folder. This report only reads those files, so it can be rebuilt from them without access to WRDS. Table \@ref(tab:tab-sources) lists the variables taken from each database.
+
+ISS Directors has one record for each director at each annual meeting of the S&P 1500 firms that ISS covers. It gives the director's classification (independent, linked or employee), the number of other public company boards the director sits on, the director's main occupation, committee memberships and the meeting date. Compustat Fundamentals Annual provides the accounting data. From CRSP, the monthly stock file provides returns, prices and shares outstanding, the names file provides the historical CUSIP and ticker of each security, and the index file provides the market return. The CRSP/Compustat Merged link table connects CRSP securities to Compustat firms.
+
+The annual meetings run from 2007 to 2024. This covers the modern ISS reporting format up to the latest complete year of CRSP data. Compustat data run from fiscal year 2005 to 2026, which covers the fiscal year before the first meeting, the year before that (needed for average assets and changes in sales), and the fiscal year that ends after the last meeting. CRSP data run from January 2006 to December 2024, when WRDS stopped updating the legacy monthly file. The raw files have `r fmt(nrow(iss_raw))` director rows, `r fmt(nrow(comp_raw))` Compustat firm-years and `r fmt(nrow(crsp_raw))` CRSP stock-months.
+
+```{r tab-sources}
+tab_sources <- tribble(
+  ~Database, ~`WRDS table`, ~`Variables used`, ~Period,
+  "ISS Directors", "risk.rmdirectors", "company and director identifiers, meeting date, CUSIP, ticker, S\\&P index (indexname), classification, outside public boards, primary occupation (prititle), audit committee membership, gender, CEO and chair flags, year joined the board, age", "Meetings 2007 to 2024",
+  "Compustat", "comp.funda", "gvkey, fiscal year and year-end date (datadate), historical SIC code (sich), CUSIP, total assets (at), total liabilities (lt), common equity (ceq), income before extraordinary items (ib), operating cash flow (oancf), sales (sale), receivables (rect), gross PP\\&E (ppegt), shares outstanding (csho), fiscal year-end price (prcc\\_f)", "Fiscal years 2005 to 2026",
+  "CRSP", "crsp.msf, crsp.msenames", "permno, month, monthly return (ret), price (prc), shares outstanding (shrout), header CUSIP (cusip) and historical CUSIP (ncusip), ticker, share code (shrcd), exchange code (exchcd)", "Jan 2006 to Dec 2024",
+  "CRSP", "crsp.msi", "value-weighted market return including dividends (vwretd)", "Jan 2006 to Dec 2024",
+  "CRSP/Compustat Merged", "crsp.ccmxpf\\_lnkhist", "gvkey, permno, link type (linktype), link priority (linkprim), first and last effective dates of the link (linkdt, linkenddt)", "All links"
+)
+
+kable(clean_tex(tab_sources), format = out_fmt, booktabs = TRUE, linesep = "", escape = FALSE,
+      caption = "Data sources and the variables taken from each.") %>%
+  style_tbl(latex_options = "HOLD_position", font_size = 9) %>%
+  column_spec(2, width = "2.6cm") %>%
+  column_spec(3, width = "7.5cm") %>%
+  column_spec(4, width = "2.4cm")
+```
+
+## Cleaning
+
+All firm and security identifiers are read as text, so that leading zeros in CUSIPs and gvkeys, and letters in some CUSIPs, are kept when the databases are merged. For ISS Directors, every column is first read as text and the numeric columns are converted afterwards. This stops `read_csv()` from guessing the wrong column type when the first rows are blank.
+
+In 2019, ISS changed its classification codes from I, L and E to I-NED, NI-NED and Exec. We map these back to I, L and E, otherwise nearly every 2019 board would appear to have no independent directors. Outside board counts above 15 (including values such as 26 and 80) are clearly recording errors, so those `r fmt(n_seats_over15)` values are set to missing. In total, `r fmt(sum(is.na(iss$outside_public_boards)))` director rows have no seat count and are left out of the busyness calculation instead of being treated as zero. Where a company has two meetings in the same year, we keep the later meeting (`r fmt(n_early_meeting)` director rows dropped), and we drop `r fmt(n_repeat_dir)` exact duplicate director records. Ages below 21 or above 100 and negative board tenures are set to missing, but the director row is kept. ISS records gender, CEO and chair flags as "Yes" or blank, so blank entries are read as zero. Finally, CEO duality (ceo\_chair) is counted only when an employee director holds both titles. This avoids counting outside directors who are CEO and chair of another company.
+
+In Compustat, we keep only firm-years with positive total assets. Where a firm has two rows for one fiscal year because it changed its year-end, the later row is kept. This leaves `r fmt(nrow(comp))` firm-years. A lagged value is only used if the firm's previous row is the previous fiscal year, so a gap in the data never makes an older year look like last year. In CRSP, each stock-month appears once. Market value uses the absolute value of the stock price, because CRSP puts a minus sign in front of the price when it reports the average of the bid and ask quotes. From the link table, we only use links of type LU or LC with primary-link flag P or C, which is the usual choice when combining CRSP and Compustat.
+
+Financial firms (SIC 6000 to 6999) and utilities (SIC 4900 to 4999) are removed, because regulation affects their accounts and their boards, and the accrual model does not suit them. To stop a few extreme values from driving the regressions, continuous accounting ratios, accrual measures and return variables used in regressions (ROA, Tobin's Q, leverage, sales growth, absolute accruals, BHAR12, prior 12-month returns, book-to-market and their lagged values) are winsorised at the 1st and 99th percentiles within each fiscal year. Log size, board counts, tenure and shares are not winsorised. The portfolio returns in H4 are also not winsorised, because they are the returns an investor would actually have earned.
+
+## Merging and sample construction
+
+First, the director-level data are collapsed to one row for each firm and meeting year. This gives `r fmt(nrow(board))` ISS firm-years, each with the board's size, the share of independent directors who are busy and the other board measures.
+
+These ISS firm-years are then linked to CRSP and Compustat step by step. First, matching the eight-digit ISS CUSIP to CRSP's historical CUSIP (`ncusip`) gives a `permno` to `r fmt(sum(board_l$permno_source == "ncusip"))` firm-years. We also checked CRSP's header CUSIP for the remaining unmatched records, which gave no extra matches, and then matched on ticker in the meeting month (`r fmt(sum(board_l$permno_source == "ticker"))` more matches, mostly in 2007, when ISS CUSIPs do not match CRSP). Any CUSIP or ticker that matches more than one security is dropped to avoid wrong links. Each `permno` is then linked to a Compustat `gvkey` using the CCM link that is valid on the meeting date. Where two ISS records link to the same `gvkey` in one year, we keep the later meeting. This removes `r fmt(nrow(board) - nrow(board_g))` firm-years and leaves the `r fmt(nrow(board_g))` firm-years at the top of Table \@ref(tab:tab-sample). Of these, `r fmt(sum(board_g$gvkey_source == "CCM"))` get a `gvkey` through CCM and `r fmt(sum(board_g$gvkey_source == "Compustat cusip"))` match directly on Compustat's nine-digit CUSIP. We check every merge by printing the number of rows before and after each step, and the code stops if a firm-year appears twice.
+
+The timing is set by joining on a firm identifier and then filtering on dates. Board data are joined to later outcomes on gvkey (for accounting data) or permno (for returns), and then only the rows inside the right date window are kept. For accounting outcomes, all of a firm's Compustat years are joined to the meeting, and we keep only the fiscal year that ends within 366 days after the meeting. For firms with spring meetings and December year-ends, this is the current fiscal year, which has already been running for three to five months when the meeting is held. Lagged values come from the fiscal year before that, which ends before the meeting. For returns, the 12 monthly returns after the meeting month are compounded. The book-to-market ratio used as a control in H4 comes from the latest fiscal year that ended at least four months before the return window starts, so the annual accounts would already have been published.
+
+Table \@ref(tab:tab-sample) shows how many firm-years are left after each step. Each hypothesis has its own sample, because each needs different variables. The H4 sample ends with meetings in 2023, so that there is a full 12-month window after the meeting before the CRSP file ends (stocks delisted during the window are compounded over the months they traded). Unexpected busyness needs at least one earlier year of data and an industry seen in earlier years, so Table \@ref(tab:tab-sample) shows both the H4 candidate sample and the final H4 sample starting in 2008.
+
+```{r tab-sample}
+kable(sample_steps, format = out_fmt,
+      col.names = c("Step", "Firm-years"),
+      booktabs = TRUE, linesep = "",
+      format.args = list(big.mark = ","),
+      caption = "Sample construction: firm-years left after each step.") %>%
+  style_tbl(latex_options = "HOLD_position")
+```
+
+## Variable measurement
+
+**Busy director and board busyness.** For director $d$ of firm $i$ at the meeting in year $t$, with $\text{Seats}_{d,t}$ the number of outside public boards,
+$$
+\text{Busy}_{d,t} = \mathbf{1}\left[\text{Seats}_{d,t} \geq 2\right], \qquad
+\text{pct\_busy}_{i,t} = \frac{1}{N^{I}_{i,t}} \sum_{d \in I_{i,t}} \text{Busy}_{d,t},
+$$
+where $I_{i,t}$ is the set of independent directors with a known seat count and $N^{I}_{i,t}$ is the number of them. A director with two outside seats sits on three boards in total, which is the cut-off used by Fich and Shivdasani (2006). We also use cut-offs of one and three outside seats, and the average number of outside seats, as checks.
+
+**Busy executive directors (H3).** With $\text{Exec}_{d,t} = 1$ when the director's ISS primary occupation is "Executive",
+$$
+\text{exec\_share}_{i,t} = \frac{\sum_{d \in I_{i,t}} \text{Busy}_{d,t}\,\text{Exec}_{d,t}}{\sum_{d \in I_{i,t}} \text{Busy}_{d,t}}.
+$$
+This is set to zero for a board with no busy independent director. The dummy any\_busy\_exec equals one when at least one busy independent director is an executive. For the split version, pct\_busy is divided into the share of independent directors who are busy executives and the share who are other busy directors. The two shares add up to pct\_busy.
+
+**Performance.** Return on assets and Tobin's Q are calculated from Compustat items: income before extraordinary items (IB), total assets (AT), common equity (CEQ), shares outstanding (CSHO) and the fiscal year-end price (PRCC\_F):
+$$
+\text{ROA}_{i,t} = \frac{\text{IB}_{i,t}}{(\text{AT}_{i,t} + \text{AT}_{i,t-1})/2}, \qquad
+Q_{i,t} = \frac{\text{AT}_{i,t} - \text{CEQ}_{i,t} + \text{CSHO}_{i,t} \times \text{PRCC\_F}_{i,t}}{\text{AT}_{i,t}}.
+$$
+
+**Discretionary accruals.** Total accruals are income before extraordinary items minus operating cash flow. We take operating cash flow from the cash flow statement instead of working it out from balance sheet changes, which Hribar and Collins (2002) show can give wrong values. For each two-digit SIC industry and fiscal year with at least 15 firms, the following regression is run on all Compustat firms outside the financial and utility industries:
+$$
+\frac{\text{TA}_{i,t}}{A_{i,t-1}} = \alpha_0 + \alpha_1 \frac{1}{A_{i,t-1}} + \alpha_2 \frac{\Delta \text{REV}_{i,t} - \Delta \text{REC}_{i,t}}{A_{i,t-1}} + \alpha_3 \frac{\text{PPE}_{i,t}}{A_{i,t-1}} + \varepsilon_{i,t},
+$$
+where $A$ is total assets, $\Delta\text{REV}$ the change in sales, $\Delta\text{REC}$ the change in receivables and PPE gross property, plant and equipment. Subtracting the change in receivables makes this the modified Jones model (Jones, 1991; Dechow et al., 1995). The four inputs are winsorised at the 1st and 99th percentiles within each fiscal year before the industry-year regressions are run. The residual $\hat\varepsilon_{i,t}$ is the discretionary accrual, and its absolute value, abs\_da, is our measure of earnings quality (a larger value means lower quality). These regressions use `r fmt(nrow(jones_in))` firm-years in `r fmt(nrow(distinct(jones_in, sic2, fyear)))` industry-years.
+
+**Returns.** For the 12 months $m = 1, \dots, 12$ after the meeting month,
+$$
+\text{BHAR12}_{i,t} = \prod_{m=1}^{12} (1 + r_{i,m}) - \prod_{m=1}^{12} (1 + r_{M,m}),
+$$
+where $r_{i,m}$ is the stock's monthly return and $r_{M,m}$ is the CRSP value-weighted market return (stocks delisted within 12 months are compounded over the months they traded). Momentum (mom12) is the stock's buy-and-hold return over the 12 months up to the meeting month.
+
+**Unexpected busyness (H4).** For each meeting year $t$, the H1 model without year dummies is fitted on the firm-years of all years before $t$, and
+$$
+\text{unexp\_busy}_{i,t} = \text{pct\_busy}_{i,t} - \widehat{\text{pct\_busy}}_{i,t},
+$$
+where predicted busyness uses the coefficients estimated on years before $t$ and firm $i$'s characteristics in year $t$. Year dummies are left out of this first-stage model because a coefficient cannot be estimated for a future year that has not been seen yet. Since average board busyness fell from 2007 to 2024, leaving out year dummies makes predicted busyness slightly too high in later years. This does not affect the test, because firms are sorted within each meeting year and the return regressions include meeting-year dummies.
+
+Table \@ref(tab:tab-definitions) defines every variable.
+
+```{r tab-definitions}
+definitions <- tribble(
+  ~Variable,      ~Definition,                                                                  ~Source,
+  "pct\\_busy",     "Share of independent directors who hold two or more outside public board seats (main measure)", "ISS",
+  "pct\\_busy1, pct\\_busy3", "The same share with one or more, and three or more, outside seats",  "ISS",
+  "avg\\_seats",    "Mean number of outside public board seats of independent directors",          "ISS",
+  "busy\\_board",   "1 if at least half of the independent directors are busy",                    "ISS",
+  "exec\\_share",   "Share of busy independent directors whose ISS primary occupation is Executive (0 if no busy director)", "ISS",
+  "any\\_busy\\_exec", "1 if at least one busy independent director is an executive",               "ISS",
+  "pct\\_busy\\_exec, pct\\_busy\\_other", "Share of independent directors who are busy executives, and who are other busy directors", "ISS",
+  "unexp\\_busy",   "pct\\_busy minus its prediction from the H1 model fitted on earlier years only", "ISS, Compustat",
+  "board\\_size",   "Number of directors",                                                         "ISS",
+  "pct\\_indep",    "Share of directors classified as independent",                                "ISS",
+  "ceo\\_chair",    "1 if one employee director is both chief executive and chair",               "ISS",
+  "avg\\_tenure",   "Mean years since the directors joined the board",                             "ISS",
+  "roa",          "Income before extraordinary items over average total assets",                 "Compustat",
+  "tobin\\_q",      "(AT $-$ CEQ $+$ CSHO $\\times$ PRCC\\_F) / AT",                                "Compustat",
+  "size",         "Natural log of total assets",                                                 "Compustat",
+  "leverage",     "Total liabilities over total assets",                                         "Compustat",
+  "sales\\_growth", "Sales over the previous year's sales, minus 1",                             "Compustat",
+  "loss",         "1 if income before extraordinary items is negative",                          "Compustat",
+  "abs\\_da",       "Absolute residual of the industry-year modified Jones model of total accruals", "Compustat",
+  "lag\\_ (prefix)", "The same variable in the fiscal year before the outcome year, which ends before the meeting", "Compustat",
+  "bhar12",       "Buy-and-hold return over the 12 months after the meeting month, minus the same for the CRSP value-weighted index", "CRSP",
+  "mom12",        "Buy-and-hold return over the 12 months ending in the meeting month",          "CRSP",
+  "log\\_me",       "Natural log of market value of equity at the end of the meeting month",       "CRSP",
+  "btm\\_lag",      "Book equity over market value, latest fiscal year ending at least four months before the return window", "Compustat"
+)
+
+kable(clean_tex(definitions), format = out_fmt, booktabs = TRUE, linesep = "", escape = FALSE,
+      caption = "Variable definitions.") %>%
+  style_tbl(latex_options = "HOLD_position", font_size = 9) %>%
+  column_spec(1, width = "3.2cm") %>%
+  column_spec(2, width = "9.5cm")
+```
+
+## Empirical models
+
+All models are estimated by ordinary least squares (OLS) with `lm()`. Industry effects are dummies for two-digit SIC codes, and time effects are dummies for the meeting year (H1, H4) or the fiscal year (H2, H3).
+
+**H1.** Here $t$ is the annual meeting year, $f$ is the first fiscal year ending after that meeting, and $f-1$ is the fiscal year before $f$ (which ends before the meeting). For firm $i$ at the meeting in year $t$,
+$$
+\text{pct\_busy}_{i,t} = \beta_0 + \beta_1 \text{Size}_{i,f-1} + \beta_2 \text{ROA}_{i,f-1} + \gamma_1 \text{Leverage}_{i,f-1} + \gamma_2 \log(\text{BoardSize}_{i,t}) + \text{Industry} + \text{Year} + \varepsilon_{i,t}.
+$$
+Size and ROA are first entered on their own (with only industry and year dummies) and then together with leverage and log board size. H1a predicts $\beta_1 > 0$ and H1b predicts $\beta_2 > 0$.
+
+**H2.** With $Y_{i,f}$ the outcome in fiscal year $f$ (ROA, Tobin's Q or abs\_da) and $Y_{i,f-1}$ the same outcome in fiscal year $f-1$,
+$$
+Y_{i,f} = \beta_0 + \beta_1 \text{pct\_busy}_{i,t} + \beta_2 Y_{i,f-1} + \text{Controls} + \text{Industry} + \text{FiscalYear} + \varepsilon_{i,f}.
+$$
+For ROA and Tobin's Q, the controls are size, leverage and sales growth (plus ROA in the Tobin's Q model), together with log board size, the share of independent directors, CEO duality and mean tenure. For abs\_da, the controls are size, leverage, ROA, sales growth, a loss dummy, log board size and the share of independent directors. The accounting controls are measured in the same fiscal year $f$ as the outcome, so that differences in size, leverage and profitability in that year are taken into account. The board controls are measured at the annual meeting in year $t$. Each model is also shown without $Y_{i,f-1}$. H2a predicts $\beta_1 < 0$ for ROA and Q and $\beta_1 > 0$ for abs\_da, and H2b predicts the opposite.
+
+**H3.** With $E$ either exec\_share or any\_busy\_exec,
+$$
+\begin{aligned}
+Y_{i,f} = {} & \beta_0 + \beta_1 \text{pct\_busy}_{i,t} + \beta_2 E_{i,t} + \beta_3 \left(\text{pct\_busy}_{i,t} \times E_{i,t}\right) + \beta_4 Y_{i,f-1} \\
+& + \text{Controls} + \text{Industry} + \text{FiscalYear} + \varepsilon_{i,f}.
+\end{aligned}
+$$
+Under the time-constraint view, $\beta_3$ is negative for ROA and Tobin's Q and positive for absolute discretionary accruals (whatever the sign of $\beta_1$). Under the active-expertise view, $\beta_3$ is positive for ROA and Tobin's Q and negative for absolute discretionary accruals. The controls are the same as in H2. In the split version, pct\_busy is replaced by pct\_busy\_exec and pct\_busy\_other to compare busy executives directly with other busy directors.
+
+**H4.** In each meeting year, firms are sorted into five equal groups by unexp\_busy (group 1 is the least unexpectedly busy and group 5 the most). The mean BHAR12 of each group is calculated each year, and a $t$-test checks whether the average of the yearly differences $\text{BHAR12}_{g1} - \text{BHAR12}_{g5}$ is zero. Because group 1 is the least unexpectedly busy, this spread has the opposite sign to the H2 relation with performance (ROA and Tobin's Q) if the market underreacts. Averaging within each year first means that each year counts once, so one bad or good year cannot look like many separate observations. The regression check is
+$$
+\text{BHAR12}_{i,t} = \beta_0 + \beta_1 \text{unexp\_busy}_{i,t} + \beta_2 \log(\text{ME}_{i,t}) + \beta_3 \log(\text{BTM}_{i,t}) + \beta_4 \text{mom12}_{i,t} + \text{Year} + \varepsilon_{i,t},
+$$
+where size, book-to-market and past returns control for the best-known return patterns. H4 predicts that $\beta_1$ has the same sign as the H2 relation with performance (ROA and Tobin's Q), and that $\beta_1 = 0$ if the market already prices busyness.
+
+## How R was used
+
+The whole analysis, from reading the raw CSV files to producing every table, figure and number in the text, is done in this one R Markdown file, so the report can be reproduced by knitting it again. Files are imported with `read_csv()` and explicit column types, `gsub()` cuts the nine-digit ISS CUSIPs to the eight digits used by CRSP, and director-level records are collapsed to firm-years with grouped `summarize()` (which also builds the H3 executive measures).
+
+The databases are merged with `left_join()` and `inner_join()`. A helper function prints the number of rows before and after each merge and stops the knit if a firm-year appears twice, and `anti_join()` lists the firm-years that could not be linked so that we can check them. The date windows (the first fiscal year ending after the meeting, the valid CCM link and the 12-month return window) are handled by joining on the firm identifier and then filtering on dates.
+
+To estimate the modified Jones model for each industry and year, we split the Compustat data by industry-year with `nest()`, run `lm()` on each group with `map()`, and put the residuals back into the firm-year data. For H4, a loop over meeting years runs the first-stage `lm()` only on earlier years, uses `predict()` for the current year, forms five groups within each year with `ntile()`, and tests the yearly group 1 minus group 5 spread with `t.test()`. In H3, interaction terms are written with `*`, and `expand.grid()` with `predict()` gives the predicted values plotted in Figure \@ref(fig:fig-h3-pred).
+
+For the robustness checks, we run year-by-year regressions and test the average yearly coefficient with a $t$-test (Fama and MacBeth, 1973), regressions on firm averages, and a 500-resample bootstrap with `rsample` (Section \@ref(robustness)). Appendix A adds firm-clustered standard errors from the `sandwich` package. Tables are made with `stargazer`, `kable()` and `kableExtra`, and plots with `ggplot2`.
+
+\newpage
+
+# Descriptive results
+
+```{r tab-seats}
+# Director-level seat counts for firm-years in the base sample
+dir_base <- semi_join(iss, panel, by = c("company_id", "year")) %>%
+  filter(!is.na(outside_public_boards), !is.na(classification)) %>%
+  mutate(
+    seats = ifelse(outside_public_boards >= 4, "4 or more", as.character(outside_public_boards)),
+    class_label = case_when(
+      classification == "I" ~ "Independent",
+      classification == "L" ~ "Linked",
+      TRUE ~ "Employee"
+    )
+  )
+
+tab_seats <- dir_base %>%
+  count(seats, class_label) %>%
+  pivot_wider(id_cols = seats, names_from = class_label, values_from = n) %>%
+  mutate(
+    Independent = ifelse(is.na(Independent), 0, Independent),
+    Linked = ifelse(is.na(Linked), 0, Linked),
+    Employee = ifelse(is.na(Employee), 0, Employee),
+    Total = Independent + Linked + Employee,
+    `Share of independent` = Independent / sum(Independent)
+  ) %>%
+  arrange(seats) %>%
+  select(seats, Independent, `Share of independent`, Linked, Employee, Total)
+
+kable(
+  tab_seats, format = out_fmt, digits = 3,
+  col.names = c("Outside public boards", "Independent", "Share of independent",
+                "Linked", "Employee", "Total"),
+  booktabs = TRUE, linesep = "",
+  format.args = list(big.mark = ","),
+  caption = "Director-years by number of outside public board seats and director classification."
+) %>%
+  style_tbl(latex_options = "HOLD_position")
+```
+
+```{r fig-seats, fig.cap="Number of outside public board seats held by directors, by director classification (base sample)."}
+ggplot(dir_base, aes(x = seats, fill = class_label)) +
+  geom_bar() +
+  scale_fill_grey(start = 0.2, end = 0.8) +
+  labs(x = "Outside public board seats", y = "Director-years", fill = "Classification")
+```
+
+```{r fig-cutoffs, fig.cap="Share of independent directors with one, two or three or more outside seats, by year."}
+# Trend in busyness under 1+, 2+, and 3+ outside board seat cutoffs
+cut_trend <- dir_base %>%
+  filter(class_label == "Independent") %>%
+  group_by(year) %>%
+  summarize(
+    `1 or more` = mean(outside_public_boards >= 1),
+    `2 or more (main)` = mean(outside_public_boards >= 2),
+    `3 or more` = mean(outside_public_boards >= 3)
+  ) %>%
+  ungroup() %>%
+  pivot_longer(cols = -year, names_to = "cutoff", values_to = "share")
+
+ggplot(cut_trend, aes(x = year, y = share, linetype = cutoff)) +
+  geom_line() +
+  geom_point() +
+  scale_x_continuous(breaks = seq(min(cut_trend$year), max(cut_trend$year), by = 2)) +
+  labs(x = "Year of annual meeting", y = "Share of independent directors",
+       linetype = "Outside seats")
+
+# Save numbers cited in text below
+ind_dir <- filter(dir_base, class_label == "Independent")
+s0 <- mean(ind_dir$outside_public_boards == 0)
+s1 <- mean(ind_dir$outside_public_boards == 1)
+s2p <- mean(ind_dir$outside_public_boards >= 2)
+s3p <- mean(ind_dir$outside_public_boards >= 3)
+s4p <- mean(ind_dir$outside_public_boards >= 4)
+s2p_emp <- mean(dir_base$outside_public_boards[dir_base$class_label == "Employee"] >= 2)
+
+busy1_first <- cut_trend$share[cut_trend$year == yr_min & cut_trend$cutoff == "1 or more"]
+busy1_last <- cut_trend$share[cut_trend$year == yr_max & cut_trend$cutoff == "1 or more"]
+busy2_first <- cut_trend$share[cut_trend$year == yr_min & cut_trend$cutoff == "2 or more (main)"]
+busy2_last <- cut_trend$share[cut_trend$year == yr_max & cut_trend$cutoff == "2 or more (main)"]
+busy3_first <- cut_trend$share[cut_trend$year == yr_min & cut_trend$cutoff == "3 or more"]
+busy3_last <- cut_trend$share[cut_trend$year == yr_max & cut_trend$cutoff == "3 or more"]
+```
+
+As shown in Table \@ref(tab:tab-seats), most independent directors in the base sample are not busy: `r pct(s0)` hold no outside public board seats and `r pct(s1)` hold just one. The remaining `r pct(s2p)` hold two or more outside seats and count as busy, while `r pct(s3p)` hold three or more and only `r pct(s4p)` hold four or more. Multiple board seats are mainly held by independent directors. Employee directors hold two or more outside seats in only `r pct(s2p_emp)` of director-years (Figure \@ref(fig:fig-seats)).
+
+We use two or more outside seats as the main cut-off because it matches the three-board rule of Fich and Shivdasani (2006) and still leaves a large enough busy group to compare (about a quarter of independent directors, compared with fewer than one in ten at three or more seats). Board busyness fell steadily over the sample period (Figure \@ref(fig:fig-cutoffs)). The share of independent directors with two or more outside seats fell from `r pct(busy2_first)` in `r yr_min` to `r pct(busy2_last)` in `r yr_max`, and the share with three or more fell by more than half, from `r pct(busy3_first)` to `r pct(busy3_last)`. In comparison, the share with at least one outside seat hardly changed (`r pct(busy1_first)` to `r pct(busy1_last)`). This shows that independent directors still take outside seats, but are much less willing (or permitted) to take a second or third one.
+
+```{r fig-trend, fig.height=3.6, fig.cap="Board busyness by year and S&P index."}
+# Board busyness by S&P index over time
+trend <- panel %>%
+  filter(!is.na(indexname)) %>%
+  group_by(year, indexname) %>%
+  summarize(
+    `Mean share of busy independent directors` = mean(pct_busy, na.rm = TRUE),
+    `Share of firms with a busy board` = mean(busy_board, na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  pivot_longer(cols = -c(year, indexname), names_to = "measure", values_to = "value")
+
+ggplot(trend, aes(x = year, y = value, linetype = indexname, shape = indexname)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(~ measure) +
+  scale_x_continuous(breaks = seq(min(trend$year), max(trend$year), by = 3)) +
+  labs(x = "Year of annual meeting", y = "Share", linetype = "Index", shape = "Index") +
+  theme(legend.position = "bottom")
+```
+
+```{r fig-pctbusy, fig.height=3.4, fig.cap="Share of busy independent directors across firm-years."}
+# Distribution of pct_busy across firm-years (dashed line at 50% busy board cutoff)
+ggplot(panel, aes(x = pct_busy)) +
+  geom_histogram(bins = 30) +
+  geom_vline(xintercept = 0.5, linetype = 2) +
+  labs(x = "Share of independent directors who are busy", y = "Firm-years")
+
+sp500_busy_first <- trend$value[trend$indexname == "S&P 500" & trend$year == yr_min &
+                                  trend$measure == "Share of firms with a busy board"]
+sp500_busy_last <- trend$value[trend$indexname == "S&P 500" & trend$year == yr_max &
+                                 trend$measure == "Share of firms with a busy board"]
+share_zero <- mean(panel$pct_busy == 0, na.rm = TRUE)
+share_busy_board <- mean(panel$busy_board, na.rm = TRUE)
+```
+
+The fall happens in all three indices (Figure \@ref(fig:fig-trend)). S&P 500 boards are the busiest in every year, followed by the S&P 400 and then the S&P 600. This already hints at the size effect tested in H1. Among S&P 500 firms, the share of busy boards (where at least half of the independent directors are busy) fell from `r pct(sp500_busy_first)` in `r yr_min` to `r pct(sp500_busy_last)` in `r yr_max`.
+
+Board busyness varies widely across firm-years (Figure \@ref(fig:fig-pctbusy)). In `r pct(share_zero)` of observations, none of the independent directors are busy, while only `r pct(share_busy_board)` reach the 50% threshold for a busy board. A yes-or-no indicator would lose most of this variation, so our regressions use the continuous share `pct_busy`, and the busy-board dummy is only used for descriptive comparisons.
+
+```{r tab-summary}
+# Summary statistics for the base sample
+tab_summary <- panel %>%
+  select(pct_busy, pct_busy1, pct_busy3, avg_seats, exec_share, any_busy_exec,
+         board_size, pct_indep, ceo_chair, avg_tenure, at, size, leverage,
+         sales_growth, roa, tobin_q, abs_da, bhar12, mom12, log_me, btm_lag) %>%
+  pivot_longer(cols = everything(), names_to = "Variable", values_to = "value") %>%
+  summarize(N = sum(!is.na(value)),
+            Mean = mean(value, na.rm = TRUE),
+            SD = sd(value, na.rm = TRUE),
+            P25 = quantile(value, 0.25, na.rm = TRUE),
+            Median = median(value, na.rm = TRUE),
+            P75 = quantile(value, 0.75, na.rm = TRUE),
+            .by = Variable) %>%
+  mutate(Variable = gsub("_", "\\\\_", Variable))
+
+kable(clean_tex(tab_summary), format = out_fmt, booktabs = TRUE, linesep = "", digits = 3,
+      escape = FALSE, format.args = list(big.mark = ","),
+      caption = "Summary statistics, base sample (total assets in millions of US dollars).") %>%
+  style_tbl(latex_options = "HOLD_position")
+```
+
+```{r tab-busy-compare}
+# Univariate comparison: busy boards (>= 50%) vs. other boards
+tab_compare <- panel %>%
+  select(busy_board, board_size, pct_indep, avg_tenure, size, leverage,
+         sales_growth, roa, tobin_q, abs_da, bhar12) %>%
+  pivot_longer(cols = -busy_board, names_to = "Variable", values_to = "value") %>%
+  summarize(mean_busy = mean(value[busy_board == 1], na.rm = TRUE),
+            mean_other = mean(value[busy_board == 0], na.rm = TRUE),
+            p_value = t.test(value[busy_board == 1], value[busy_board == 0])$p.value,
+            .by = Variable) %>%
+  mutate(difference = mean_busy - mean_other,
+         Variable = gsub("_", "\\\\_", Variable)) %>%
+  select(Variable, mean_busy, mean_other, difference, p_value)
+
+kable(clean_tex(tab_compare), format = out_fmt, escape = FALSE,
+      col.names = c("Variable", "Busy boards", "Other boards", "Difference", "p-value"),
+      booktabs = TRUE, linesep = "", digits = 3,
+      caption = paste0("Means for firm-years where at least half of the independent ",
+                       "directors are busy (",
+                       format(sum(panel$busy_board == 1, na.rm = TRUE), big.mark = ","),
+                       ") and for other firm-years (",
+                       format(sum(panel$busy_board == 0, na.rm = TRUE), big.mark = ","),
+                       "), with the p-value of a two-sample t-test of the difference. No controls.")) %>%
+  style_tbl(latex_options = "HOLD_position")
+
+med_at <- median(panel$at, na.rm = TRUE) / 1000
+```
+
+Table \@ref(tab:tab-summary) describes the base sample. The average board has about `r round(mean(panel$board_size))` directors, and `r pct(mean(panel$pct_indep))` of them are independent. The median firm has total assets of `r round(med_at, 1)` billion US dollars. On average, `r pct(mean(panel$pct_busy))` of independent directors are busy (median `r pct(median(panel$pct_busy))`). Busy executive directors are less common: only `r pct(mean(panel$any_busy_exec))` of firm-years have at least one.
+
+Before controlling for firm characteristics, Table \@ref(tab:tab-busy-compare) shows that busy boards are found in larger and more leveraged companies with bigger boards and shorter average director tenure. Raw ROA and later stock returns do not differ significantly between the two groups, but Tobin's Q is lower and absolute discretionary accruals are higher for busy boards. These simple differences should not be read as effects of busyness, because busy boards are mostly in large companies, which tend to have lower Tobin's Q. Section \@ref(results) adds controls in regressions.
+
+```{r tab-corr}
+# Lower-triangle correlation matrix
+corr_vars <- c(pct_busy = "Busy share", exec_share = "Executive share of busy",
+               size = "Size", leverage = "Leverage", roa = "ROA", tobin_q = "Tobin's Q",
+               abs_da = "Abs. disc. accruals", lag_roa = "ROA, previous year",
+               pct_indep = "Independent share", avg_tenure = "Mean tenure")
+
+cm <- cor(as.data.frame(panel[, names(corr_vars)]), use = "pairwise.complete.obs")
+cm[upper.tri(cm, diag = TRUE)] <- NA
+rownames(cm) <- paste0("(", seq_along(corr_vars), ") ", corr_vars)
+colnames(cm) <- paste0("(", seq_along(corr_vars), ")")
+cm <- cm[-1, -ncol(cm)]
+
+kable(cm, format = out_fmt, booktabs = TRUE, linesep = "", digits = 2,
+      caption = "Pearson correlations, base sample (pairwise complete observations).") %>%
+  style_tbl(latex_options = c("HOLD_position", "scale_down"))
+```
+
+Busyness has the strongest correlation with size (`r round(cor(panel$pct_busy, panel$size, use = "complete.obs"), 2)`), the share of independent directors (`r round(cor(panel$pct_busy, panel$pct_indep, use = "complete.obs"), 2)`) and leverage (`r round(cor(panel$pct_busy, panel$leverage, use = "complete.obs"), 2)`), which again fits H1a (Table \@ref(tab:tab-corr)). The largest correlation in Table \@ref(tab:tab-corr) is `r round(cor(panel$roa, panel$lag_roa, use = "complete.obs"), 2)`, between ROA and its lagged value. This is not high enough to cause a serious collinearity problem.
+
+\newpage
+
+# Results
+
+Unless stated otherwise, we test statistical significance at the 5% level.
+
+## H1: Which firms have busier boards {#results-h1}
+
+```{r reg-h1}
+# H1 regressions: size alone, ROA alone, and full specification
+m_h1_size <- lm(pct_busy ~ lag_size + factor(sic2) + factor(year), data = h1)
+m_h1_roa <- lm(pct_busy ~ lag_roa + factor(sic2) + factor(year), data = h1)
+m_h1_both <- lm(
+  pct_busy ~ lag_size + lag_roa + lag_leverage + log(board_size) +
+    factor(sic2) + factor(year),
+  data = h1
+)
+```
+
+```{r tab-h1, results='asis'}
+render_stargazer(m_h1_size, m_h1_roa, m_h1_both,
+          dep.var.labels.include = FALSE,
+          dep.var.caption = "Share of busy independent directors (pct\\_busy)",
+          header = FALSE, no.space = TRUE, font.size = "small",
+          table.placement = "H",
+          omit = c("sic2", "year"),
+          omit.stat = c("f", "ser"),
+          add.lines = list(c("Industry dummies", "Yes", "Yes", "Yes"),
+                           c("Year dummies", "Yes", "Yes", "Yes")),
+          title = "Which firms have busier boards (H1). OLS regressions of the share of busy independent directors at the annual meeting on firm traits from the fiscal year before the meeting and current board size, with two-digit SIC industry and meeting-year dummies. Column 3 is the main test.",
+          label = "tab:h1")
+```
+
+```{r fig-h1-groups, fig.height=3.4, fig.cap="Share of busy independent directors by size group and ROA group."}
+# Sort firms into 5 size and ROA groups within each year
+f5_data <- h1 %>%
+  mutate(size_group = ntile(lag_size, 5), roa_group = ntile(lag_roa, 5), .by = year) %>%
+  select(pct_busy, size_group, roa_group) %>%
+  pivot_longer(cols = c(size_group, roa_group), names_to = "trait", values_to = "group") %>%
+  group_by(trait, group) %>%
+  summarize(
+    mean_busy = mean(pct_busy),
+    se = sd(pct_busy) / sqrt(n()),
+    firm_years = n()
+  ) %>%
+  ungroup() %>%
+  mutate(trait = ifelse(trait == "size_group", "Size, previous fiscal year",
+                        "ROA, previous fiscal year"))
+
+ggplot(f5_data, aes(x = factor(group), y = mean_busy)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = mean_busy - 1.96 * se, ymax = mean_busy + 1.96 * se), width = 0.2) +
+  facet_wrap(~ trait) +
+  labs(x = "Group within year (1 = lowest, 5 = highest)",
+       y = "Mean share of busy independent directors")
+
+# Extract key H1 coefficients and economic magnitudes for text
+size_coef_col1 <- coef(m_h1_size)["lag_size"]
+size_coef_col3 <- coef(m_h1_both)["lag_size"]
+roa_coef_col2 <- coef(m_h1_roa)["lag_roa"]
+roa_coef_col3 <- coef(m_h1_both)["lag_roa"]
+
+size_effect <- size_coef_col3 * IQR(h1$lag_size)
+roa_effect <- roa_coef_col3 * IQR(h1$lag_roa)
+assets_p25 <- exp(quantile(h1$lag_size, 0.25)) / 1000
+assets_p75 <- exp(quantile(h1$lag_size, 0.75)) / 1000
+
+busy_smallest <- f5_data$mean_busy[f5_data$trait == "Size, previous fiscal year" & f5_data$group == 1]
+busy_largest <- f5_data$mean_busy[f5_data$trait == "Size, previous fiscal year" & f5_data$group == 5]
+busy_low_roa <- f5_data$mean_busy[f5_data$trait == "ROA, previous fiscal year" & f5_data$group == 1]
+busy_high_roa <- f5_data$mean_busy[f5_data$trait == "ROA, previous fiscal year" & f5_data$group == 5]
+```
+
+The regression results in Table \@ref(tab:h1) strongly support H1a. In column 1, a one-unit increase in lagged log total assets is associated with a `r round(size_coef_col1, 3)` higher share of busy independent directors (p < 0.001), and the coefficient hardly changes when ROA, leverage and board size are added in column 3 (`r round(size_coef_col3, 3)`). The size effect is also large in economic terms. Moving from the 25th to the 75th percentile of total assets (about `r round(assets_p25, 1)` billion to `r round(assets_p75, 1)` billion US dollars) increases the busy-director share by `r round(100 * size_effect, 1)` percentage points, compared with a sample mean of `r pct(mean(h1$pct_busy))`. Figure \@ref(fig:fig-h1-groups) shows the same steady rise without controls, from `r pct(busy_smallest)` in the smallest size group to `r pct(busy_largest)` in the largest.
+
+However, the data do not support H1b. Lagged ROA has a negative sign both on its own (`r round(roa_coef_col2, 3)` in column 2) and with controls (`r round(roa_coef_col3, 3)` in column 3, p < 0.001). The effect is very small: moving lagged ROA from the 25th to the 75th percentile lowers the busy-director share by only `r round(100 * abs(roa_effect), 1)` percentage points. In Figure \@ref(fig:fig-h1-groups), this drop comes mostly from the most profitable group (`r pct(busy_high_roa)`), while the other four groups are close together (`r pct(busy_low_roa)` in the bottom group). Lagged ROA itself also explains very little of the variation in busyness (R-squared of `r round(summary(m_h1_roa)$r.squared, 3)`, compared with `r round(summary(m_h1_size)$r.squared, 3)` for size). Both lagged leverage and log board size are positive and significant in column 3.
+
+Taken together, busy directors sit mostly on the boards of large firms, but not of firms with higher past profits. This agrees with Ferris et al. (2003) on firm size, but not on past performance. It suggests that directors are attracted by the visibility of a large company rather than its recent earnings. These findings matter for the later tests. Since busy directors do not seem to choose firms with higher past profits, selection on ROA is unlikely to bias our performance results. H1 does not test whether they choose companies with higher stock market valuations. Since firm size is the main driver of board busyness, every H2 regression controls for size, and H4 uses the H1 model to estimate unexpected busyness.
+
+## H2: Board busyness and firm performance {#results-h2}
+
+```{r fig-box, fig.height=3.4, fig.cap="ROA and Tobin's Q for busy boards and other boards (H2 sample)."}
+h2p %>%
+  mutate(board_type = ifelse(busy_board == 1, "Busy board", "Other board")) %>%
+  mutate(ROA = roa, `Tobin's Q` = tobin_q) %>%
+  select(board_type, ROA, `Tobin's Q`) %>%
+  pivot_longer(cols = -board_type, names_to = "outcome", values_to = "value") %>%
+  ggplot(aes(x = board_type, y = value)) +
+  geom_boxplot() +
+  facet_wrap(~ outcome, scales = "free_y") +
+  labs(x = "", y = "")
+```
+
+```{r fig-bins, fig.height=3.4, fig.cap="Mean Tobin's Q by share of busy independent directors, with 95% confidence intervals."}
+# Mean Tobin's Q across bands of pct_busy before controls
+q_bins <- h2p %>%
+  mutate(band = cut(pct_busy, breaks = c(0, 0.125, 0.25, 0.375, 0.5, 1),
+                    include.lowest = TRUE, right = FALSE)) %>%
+  summarize(mean_q = mean(tobin_q),
+            se_q = sd(tobin_q) / sqrt(n()),
+            firm_years = n(),
+            .by = band) %>%
+  arrange(band)
+
+ggplot(q_bins, aes(x = band, y = mean_q)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = mean_q - 1.96 * se_q, ymax = mean_q + 1.96 * se_q),
+                width = 0.2) +
+  labs(x = "Share of independent directors who are busy", y = "Mean Tobin's Q")
+```
+
+Figures \@ref(fig:fig-box) and \@ref(fig:fig-bins) show the raw data without any controls. The ROA of busy boards and other boards is almost the same. However, companies with busier boards have a slightly lower Tobin's Q: the mean is `r round(q_bins$mean_q[1], 2)` for boards where fewer than one in eight independent directors are busy and `r round(q_bins$mean_q[nrow(q_bins)], 2)` where at least half are. At first glance, therefore, busier boards look slightly less valuable in the market.
+
+```{r reg-h2}
+# H2 regressions: ROA, Tobin's Q, and absolute discretionary accruals (without and with lagged outcome)
+m_roa <- lm(
+  roa ~ pct_busy + size + leverage + sales_growth + log(board_size) +
+    pct_indep + ceo_chair + avg_tenure + factor(sic2) + factor(fyear),
+  data = h2p
+)
+m_roa_l <- lm(
+  roa ~ pct_busy + lag_roa + size + leverage + sales_growth + log(board_size) +
+    pct_indep + ceo_chair + avg_tenure + factor(sic2) + factor(fyear),
+  data = h2p
+)
+
+m_q <- lm(
+  tobin_q ~ pct_busy + roa + size + leverage + sales_growth + log(board_size) +
+    pct_indep + ceo_chair + avg_tenure + factor(sic2) + factor(fyear),
+  data = h2p
+)
+m_q_l <- lm(
+  tobin_q ~ pct_busy + lag_tobin_q + roa + size + leverage + sales_growth + log(board_size) +
+    pct_indep + ceo_chair + avg_tenure + factor(sic2) + factor(fyear),
+  data = h2p
+)
+
+m_da <- lm(
+  abs_da ~ pct_busy + size + leverage + roa + sales_growth + loss +
+    log(board_size) + pct_indep + factor(sic2) + factor(fyear),
+  data = h2a
+)
+m_da_l <- lm(
+  abs_da ~ pct_busy + lag_abs_da + size + leverage + roa + sales_growth + loss +
+    log(board_size) + pct_indep + factor(sic2) + factor(fyear),
+  data = h2a
+)
+```
+
+```{r tab-h2, results='asis'}
+render_stargazer(m_roa, m_roa_l, m_q, m_q_l, m_da, m_da_l,
+          dep.var.labels.include = FALSE,
+          dep.var.caption = "Outcome in the fiscal year ending after the meeting",
+          column.labels = c("ROA", "ROA", "Tobin's Q", "Tobin's Q", "Abs. DA", "Abs. DA"),
+          header = FALSE, no.space = TRUE, font.size = "scriptsize",
+          table.placement = "H",
+          omit = c("sic2", "fyear"),
+          omit.stat = c("f", "ser"),
+          add.lines = list(c("Industry dummies", rep("Yes", 6)),
+                           c("Fiscal year dummies", rep("Yes", 6))),
+          title = "Board busyness and firm performance (H2). OLS regressions of the outcome in the first fiscal year ending after the meeting. Columns 2, 4 and 6 add the outcome of the year before as a control.",
+          label = "tab:h2")
+
+q_coef_nolag <- coef(m_q)["pct_busy"]
+q_coef_lag <- coef(m_q_l)["pct_busy"]
+q_p_lag <- summary(m_q_l)$coefficients["pct_busy", "Pr(>|t|)"]
+da_p_lag <- summary(m_da_l)$coefficients["pct_busy", "Pr(>|t|)"]
+busy_iqr <- IQR(h2p$pct_busy)
+q_effect <- q_coef_lag * busy_iqr
+```
+
+Once firm size and other controls are added in Table \@ref(tab:h2), the result for firm value is reversed. The coefficient on `pct_busy` in the Tobin's Q regression becomes positive and significant: `r round(q_coef_nolag, 3)` without the lagged outcome (column 3) and `r round(q_coef_lag, 3)` once lagged Q is included (column 4, p = `r round(q_p_lag, 3)`). The downward slope in Figure \@ref(fig:fig-bins) was caused by firm size. Larger companies have more busy directors and also tend to have a lower Tobin's Q, so the sign flips once we compare firms of similar size. The coefficient for ROA stays close to zero both without and with the lagged outcome (columns 1 and 2). For absolute discretionary accruals, the coefficient is negative (pointing to better earnings quality), but it is significant only at the 10% level without the lag (column 5) and becomes insignificant once last year's accruals are included (column 6, p = `r round(da_p_lag, 3)`).
+
+Adding last year's Q reduces the busyness coefficient from `r round(q_coef_nolag, 3)` to `r round(q_coef_lag, 3)`. This means most of the relation in column 3 comes from firms that already had higher valuations before the annual meeting.
+
+Even in column 4, the effect is small. Moving from the 25th percentile of board busyness (`r pct(quantile(h2p$pct_busy, 0.25))`) to the 75th percentile (`r pct(quantile(h2p$pct_busy, 0.75))`) raises predicted Tobin's Q by about `r round(q_effect, 3)`, or `r pct(q_effect / mean(h2p$tobin_q))` of the sample mean (`r round(mean(h2p$tobin_q), 2)`).
+
+These results do not support the monitoring hypothesis (H2a): busier boards do not have weaker profitability, lower valuations or worse earnings quality. The expertise view (H2b) is partly supported through firm value. This is consistent with investors valuing busy directors' advisory experience (Field et al., 2013) or reputation (Fama and Jensen, 1983) even without higher current ROA. However, Section \@ref(robustness) shows that the Tobin's Q result is not true in every check.
+
+```{r tab-jones}
+jones_tab <- jones_coef %>%
+  mutate(term = gsub("\\(Intercept\\)", "Intercept", term),
+         term = gsub("_", "\\\\_", term))
+
+kable(clean_tex(jones_tab), format = out_fmt, escape = FALSE,
+      col.names = c("Term", "Industry-year regressions", "Mean estimate", "Median estimate"),
+      booktabs = TRUE, linesep = "", digits = 3,
+      caption = paste0("The modified Jones model of total accruals: ", jones_r2$groups,
+                       " industry-year regressions, with a mean of ",
+                       round(jones_r2$mean_firms), " firms and a mean R-squared of ",
+                       round(jones_r2$mean_r2, 2),
+                       ". The absolute residual is the measure of earnings quality in H2.")) %>%
+  style_tbl(latex_options = "HOLD_position")
+```
+
+The first-stage modified Jones regressions work reasonably well (Table \@ref(tab:tab-jones)). Across `r jones_r2$groups` industry-years with an average of `r round(jones_r2$mean_firms)` firms each, the regressions explain on average `r round(100 * jones_r2$mean_r2)`% of the variation in total accruals. Gross PP&E has the expected negative coefficient because depreciation reduces accruals.
+
+## H3: Time constraints and busy executive directors {#results-h3}
+
+```{r tab-exec}
+# Yearly prevalence of busy executive directors
+tab_exec <- panel %>%
+  group_by(year) %>%
+  summarize(
+    firm_years = n(),
+    exec_of_indep = mean(pct_exec_indep, na.rm = TRUE),
+    exec_of_busy = sum(n_busy_exec) / sum(n_busy_indep),
+    boards_any = mean(any_busy_exec)
+  ) %>%
+  ungroup() %>%
+  arrange(year) %>%
+  mutate(year = as.character(year))
+
+kable(
+  tab_exec, format = out_fmt, booktabs = TRUE, linesep = "", digits = 3,
+  format.args = list(big.mark = ","),
+  col.names = c("Year", "Firm-years", "Executives among independent directors",
+                "Executives among busy independent directors",
+                "Boards with a busy executive"),
+  caption = "How common busy executive directors are."
+) %>%
+  style_tbl(latex_options = c("HOLD_position", "scale_down"))
+
+exec_busy_first <- first(tab_exec$exec_of_busy)
+exec_busy_last <- last(tab_exec$exec_of_busy)
+boards_exec_first <- first(tab_exec$boards_any)
+boards_exec_last <- last(tab_exec$boards_any)
+```
+
+Busy executive directors are a small group that has shrunk over time (Table \@ref(tab:tab-exec)). In every year, between `r pct(min(tab_exec$exec_of_indep))` and `r pct(max(tab_exec$exec_of_indep))` of independent directors give "Executive" as their main occupation, so the occupation data are stable. However, among busy independent directors, the executive share fell from `r pct(exec_busy_first)` in `r yr_min` to `r pct(exec_busy_last)` in `r yr_max`, and the share of boards with at least one busy executive fell from `r pct(boards_exec_first)` to `r pct(boards_exec_last)`. Directors with a full-time executive job have mostly stopped taking a second and third outside seat. Since few boards have busy executives, the H3 test is weaker, especially in the later years.
+
+```{r reg-h3}
+# H3 interaction models: exec_share (columns 1-3) and any_busy_exec (columns 4-6)
+m3_roa_s <- lm(paste("roa ~ pct_busy * exec_share + lag_roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+m3_q_s <- lm(paste("tobin_q ~ pct_busy * exec_share + lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+m3_da_s <- lm(paste("abs_da ~ pct_busy * exec_share + lag_abs_da +", ctrl_da, "+", dummy_fy), data = h2a)
+
+m3_roa_d <- lm(paste("roa ~ pct_busy * any_busy_exec + lag_roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+m3_q_d <- lm(paste("tobin_q ~ pct_busy * any_busy_exec + lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+m3_da_d <- lm(paste("abs_da ~ pct_busy * any_busy_exec + lag_abs_da +", ctrl_da, "+", dummy_fy), data = h2a)
+
+# Split specification: busy executives vs. other busy independent directors
+m3_roa_split <- lm(paste("roa ~ pct_busy_exec + pct_busy_other + lag_roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+m3_q_split <- lm(paste("tobin_q ~ pct_busy_exec + pct_busy_other + lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+m3_da_split <- lm(paste("abs_da ~ pct_busy_exec + pct_busy_other + lag_abs_da +", ctrl_da, "+", dummy_fy), data = h2a)
+```
+
+```{r tab-h3, results='asis'}
+render_stargazer(m3_roa_s, m3_q_s, m3_da_s, m3_roa_d, m3_q_d, m3_da_d,
+          dep.var.labels.include = FALSE,
+          dep.var.caption = "Outcome in the fiscal year ending after the meeting",
+          column.labels = c("ROA", "Tobin's Q", "Abs. DA", "ROA", "Tobin's Q", "Abs. DA"),
+          header = FALSE, no.space = TRUE, font.size = "scriptsize",
+          table.placement = "H",
+          keep = c("pct_busy", "exec_share", "any_busy_exec"),
+          omit.stat = c("f", "ser"),
+          add.lines = list(c("Lagged outcome and H2 controls", rep("Yes", 6)),
+                           c("Industry and fiscal year dummies", rep("Yes", 6))),
+          title = "Busy executive directors (H3). The H2 models with the lagged outcome, with busyness interacted with the share of busy independent directors who are executives (columns 1 to 3) and with a dummy for at least one busy executive (columns 4 to 6). Only the busyness terms are shown.",
+          label = "tab:h3")
+```
+
+```{r tab-h3-split}
+tab_split <- bind_rows(
+  coef_row(m3_roa_split, "pct_busy_exec", "Split", "ROA"),
+  coef_row(m3_roa_split, "pct_busy_other", "Split", "ROA"),
+  coef_row(m3_q_split, "pct_busy_exec", "Split", "Tobin's Q"),
+  coef_row(m3_q_split, "pct_busy_other", "Split", "Tobin's Q"),
+  coef_row(m3_da_split, "pct_busy_exec", "Split", "Abs. discretionary accruals"),
+  coef_row(m3_da_split, "pct_busy_other", "Split", "Abs. discretionary accruals")
+) %>%
+  select(-check) %>%
+  mutate(term = gsub("_", "\\\\_", term))
+
+kable(clean_tex(tab_split), format = out_fmt, booktabs = TRUE, linesep = "", digits = 4,
+      escape = FALSE, format.args = list(big.mark = ","),
+      col.names = c("Outcome", "Measure", "Estimate", if (is_html) "95% low" else "95\\% low", if (is_html) "95% high" else "95\\% high", "p-value", "N"),
+      caption = "Busy executive directors (H3), split version.") %>%
+  style_tbl(latex_options = "HOLD_position")
+
+inter_q_coef <- coef(m3_q_s)["pct_busy:exec_share"]
+inter_q_p <- summary(m3_q_s)$coefficients["pct_busy:exec_share", "Pr(>|t|)"]
+other_q_coef <- coef(m3_q_split)["pct_busy_other"]
+other_q_p <- summary(m3_q_split)$coefficients["pct_busy_other", "Pr(>|t|)"]
+```
+
+The data show neither a time-constraint penalty nor an active-expertise benefit, so H3 is not supported. Table \@ref(tab:h3) interacts `pct_busy` with the executive share of busy directors (columns 1 to 3) and with a dummy for having at least one busy executive (columns 4 to 6). None of the interaction terms is statistically significant in the six regressions. The estimates are small and their signs vary. For example, the Tobin's Q interaction with `exec_share` is `r round(inter_q_coef, 3)` (p = `r round(inter_q_p, 3)`).
+
+Splitting busy directors into executives and others gives the same conclusion (Table \@ref(tab:tab-h3-split)). The 95% confidence intervals for `pct_busy_exec` and `pct_busy_other` overlap widely for all three outcomes. Only other busy directors have a significant positive coefficient for Tobin's Q (`r round(other_q_coef, 3)`, p = `r round(other_q_p, 3)`, close to the H2 estimate), but the difference between the two groups is not statistically significant. This matches the insignificant interactions in Table \@ref(tab:h3).
+
+```{r fig-h3-pred, fig.height=3.4, fig.cap="Predicted ROA and Tobin's Q for boards with and without a busy executive director."}
+# Build prediction grid holding controls at sample means and using modal industry/year
+top_sic2 <- as.numeric(names(sort(table(h2p$sic2), decreasing = TRUE))[1])
+top_fyear <- as.numeric(names(sort(table(h2p$fyear), decreasing = TRUE))[1])
+min_busy_exec <- quantile(h2p$pct_busy[h2p$any_busy_exec == 1], 0.05)
+
+h3_grid <- expand.grid(
+  pct_busy = seq(0, quantile(h2p$pct_busy, 0.95), length.out = 40),
+  any_busy_exec = c(0, 1)
+) %>%
+  filter(any_busy_exec == 0 | pct_busy >= min_busy_exec) %>%
+  mutate(
+    lag_roa = mean(h2p$lag_roa),
+    lag_tobin_q = mean(h2p$lag_tobin_q),
+    roa = mean(h2p$roa),
+    size = mean(h2p$size),
+    leverage = mean(h2p$leverage),
+    sales_growth = mean(h2p$sales_growth),
+    board_size = mean(h2p$board_size),
+    pct_indep = mean(h2p$pct_indep),
+    ceo_chair = mean(h2p$ceo_chair),
+    avg_tenure = mean(h2p$avg_tenure),
+    sic2 = top_sic2,
+    fyear = top_fyear
+  )
+
+pred_roa <- as_tibble(predict(m3_roa_d, newdata = h3_grid, interval = "confidence"))
+pred_q <- as_tibble(predict(m3_q_d, newdata = h3_grid, interval = "confidence"))
+
+f8_data <- bind_rows(
+  bind_cols(h3_grid, pred_roa) %>% mutate(outcome = "ROA"),
+  bind_cols(h3_grid, pred_q) %>% mutate(outcome = "Tobin's Q")
+) %>%
+  mutate(board = ifelse(any_busy_exec == 1, "At least one busy executive", "No busy executive"))
+
+ggplot(f8_data, aes(x = pct_busy, y = fit, linetype = board)) +
+  geom_ribbon(aes(ymin = lwr, ymax = upr, group = board), alpha = 0.15) +
+  geom_line() +
+  facet_wrap(~ outcome, scales = "free_y") +
+  labs(x = "Share of independent directors who are busy", y = "Predicted value",
+       linetype = "") +
+  theme(legend.position = "bottom")
+```
+
+Figure \@ref(fig:fig-h3-pred) shows the predicted ROA and Tobin's Q for boards with and without a busy executive. The two lines are close together, and each lies inside the other's confidence band across the whole range of busyness. Neither the time-constraint view nor the active-expertise view can be seen in the data. This could be because time is not the main constraint for directors of large firms, or because the "Executive" label is too broad to isolate the directors with the least spare time. The small and falling number of busy executives also makes any real difference hard to detect.
+
+## H4: Market pricing of board busyness {#results-h4}
+
+```{r h4-unexpected, include=FALSE}
+## First stage for H4: fit the H1 model on earlier years only
+# For each meeting year t, fit the H1 model on years < t and take the residual
+f_h4_first <- "pct_busy ~ lag_size + lag_roa + lag_leverage + log(board_size) + factor(sic2)"
+h4_years <- sort(unique(h1$year))
+h4_years <- h4_years[h4_years > min(h4_years) & h4_years <= 2023]
+
+unexp_list <- list()
+for (t in h4_years) {
+  train <- filter(h1, year < t)
+  test <- filter(h1, year == t, sic2 %in% unique(train$sic2))
+  m_t <- lm(f_h4_first, data = train)
+  unexp_list[[as.character(t)]] <- test %>%
+    mutate(unexp_busy = pct_busy - predict(m_t, newdata = test)) %>%
+    select(company_id, year, unexp_busy)
+}
+unexp <- bind_rows(unexp_list)
+
+# Sort into 5 quintiles of unexpected busyness within each year
+h4u <- h4 %>%
+  inner_join(unexp, by = c("company_id", "year")) %>%
+  mutate(group = ntile(unexp_busy, 5), .by = year)
+```
+
+```{r h4-portfolios}
+# Portfolio returns by year and unexpected-busyness group (unwinsorised returns)
+port_year <- h4u %>%
+  group_by(year, group) %>%
+  summarize(mean_bhar = mean(bhar12_raw), firms = n()) %>%
+  ungroup()
+
+spread <- port_year %>%
+  select(year, group, mean_bhar) %>%
+  pivot_wider(names_from = group, values_from = mean_bhar, names_prefix = "g") %>%
+  arrange(year) %>%
+  mutate(spread = g1 - g5)
+
+spread_test <- t.test(spread$spread)
+
+tab_port <- port_year %>%
+  group_by(group) %>%
+  summarize(
+    years = n(),
+    avg_firms = mean(firms),
+    mean_bhar = mean(mean_bhar)
+  ) %>%
+  ungroup() %>%
+  left_join(
+    h4u %>%
+      group_by(group) %>%
+      summarize(mean_unexp = mean(unexp_busy), mean_pct_busy = mean(pct_busy)) %>%
+      ungroup(),
+    by = "group"
+  ) %>%
+  arrange(group) %>%
+  mutate(group = as.character(group))
+```
+
+```{r tab-h4}
+tab_port_out <- tab_port %>%
+  select(group, avg_firms, mean_pct_busy, mean_unexp, mean_bhar) %>%
+  mutate(avg_firms = round(avg_firms)) %>%
+  bind_rows(tibble(group = "1 minus 5", mean_bhar = mean(spread$spread)))
+
+kable(tab_port_out, format = out_fmt, booktabs = TRUE, linesep = "", digits = 3,
+      col.names = c("Group (1 = least unexpectedly busy)", "Firms per year", if (is_html) "Mean pct_busy" else "Mean pct\\_busy",
+                    "Mean unexpected busyness", "Mean 12-month market-adjusted return"),
+      escape = FALSE,
+      caption = paste0("Returns after the annual meeting by group of unexpected busyness (H4), ",
+                       "meetings ", min(spread$year), " to ", max(spread$year), ". Groups are formed ",
+                       "within each year; returns are averaged within each group and year, then across years. ",
+                       "The t-test of the mean yearly difference between groups 1 and 5 gives t = ",
+                       round(spread_test$statistic, 2), " (p = ", round(spread_test$p.value, 3),
+                       ", ", nrow(spread), " years).")) %>%
+  style_tbl(latex_options = c("HOLD_position", "scale_down"))
+```
+
+```{r fig-h4-spread, fig.height=3.2, fig.cap="Group 1 minus group 5 return spread by meeting year."}
+ggplot(spread, aes(x = year, y = spread)) +
+  geom_col() +
+  geom_hline(yintercept = 0, color = "darkgrey") +
+  geom_hline(yintercept = mean(spread$spread), linetype = 2) +
+  scale_x_continuous(breaks = spread$year) +
+  labs(x = "Year of annual meeting", y = "Group 1 minus group 5") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+
+group1 <- tab_port[tab_port$group == "1", ]
+group5 <- tab_port[tab_port$group == "5", ]
+n_pos <- sum(spread$spread > 0)
+best_year <- spread$year[which.max(spread$spread)]
+mean_wo_best <- mean(spread$spread[spread$year != best_year])
+```
+
+The H4 sample has `r fmt(nrow(h4u))` firm-years from meetings in `r min(spread$year)` to `r max(spread$year)`, about `r fmt(nrow(h4u) / nrow(spread))` a year. Unexpected busyness averages `r round(group1$mean_unexp, 3)` in group 1 and `r round(group5$mean_unexp, 3)` in group 5, while raw busyness rises from `r pct(group1$mean_pct_busy)` to `r pct(group5$mean_pct_busy)` (Table \@ref(tab:tab-h4)).
+
+Firms with the most unexpectedly busy boards earn lower returns after the meeting than firms in the least unexpectedly busy group, although returns do not fall steadily across the groups in between. Over the 12 months after the meeting, group 1 beats the market by `r pct(group1$mean_bhar)` on average, compared with `r pct(group5$mean_bhar)` for group 5. The average yearly spread of `r round(100 * mean(spread$spread), 1)` percentage points (p = `r round(spread_test$p.value, 3)`) is significant only at the 10% level. Figure \@ref(fig:fig-h4-spread) shows that this spread is not reliable. It is positive in `r n_pos` of `r nrow(spread)` years, but it is driven mainly by a few strong years, especially `r best_year`. Without `r best_year`, the average spread falls to `r round(100 * mean_wo_best, 1)` percentage points.
+
+```{r fig-car, fig.height=3.2, fig.cap="Cumulative market-adjusted return after the meeting, groups 1 and 5."}
+# Compute cumulative market-adjusted returns for months 1 to 12 after meeting
+ev_h4 <- ev_win %>%
+  filter(!is.na(vwretd)) %>%
+  mutate(rel_month = mindex - midx) %>%
+  inner_join(select(h4u, company_id, year, group), by = c("company_id", "year")) %>%
+  filter(group %in% c(1, 5))
+
+car_list <- list()
+for (k in 1:12) {
+  car_list[[k]] <- ev_h4 %>%
+    filter(rel_month <= k) %>%
+    summarize(bhar = prod(1 + ret) - prod(1 + vwretd), .by = c(company_id, year, group)) %>%
+    group_by(year, group) %>%
+    summarize(mean_bhar = mean(bhar)) %>%
+    group_by(group) %>%
+    summarize(mean_bhar = mean(mean_bhar)) %>%
+    ungroup() %>%
+    mutate(month = k)
+}
+
+car <- bind_rows(car_list) %>%
+  mutate(
+    group_label = ifelse(
+      group == 1,
+      "Group 1 (least unexpectedly busy)",
+      "Group 5 (most unexpectedly busy)"
+    )
+  )
+
+ggplot(car, aes(x = month, y = mean_bhar, linetype = group_label)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 0, color = "darkgrey") +
+  scale_x_continuous(breaks = 1:12) +
+  labs(x = "Months after the annual meeting month",
+       y = "Mean market-adjusted return", linetype = "")
+
+car_g1_m12 <- car$mean_bhar[car$group == 1 & car$month == 12]
+car_g5_m12 <- car$mean_bhar[car$group == 5 & car$month == 12]
+g5_lowest <- min(car$mean_bhar[car$group == 5])
+```
+
+Figure \@ref(fig:fig-car) shows how the gap builds up over time. Group 5 falls behind the market in the first six months after the meeting, reaching `r pct(g5_lowest)` at its lowest, and then recovers. Group 1 earns small positive returns from the start. By month 12, the gap is `r round(100 * (car_g1_m12 - car_g5_m12), 1)` percentage points.
+
+```{r reg-h4}
+# Return regressions controlling for size, book-to-market, momentum and year
+m4_unexp <- lm(bhar12 ~ unexp_busy + log_me + log(btm_lag) + mom12 + factor(year), data = h4u)
+m4_raw <- lm(bhar12 ~ pct_busy + log_me + log(btm_lag) + mom12 + factor(year), data = h4u)
+
+unexp_coef <- coef(m4_unexp)["unexp_busy"]
+unexp_p <- summary(m4_unexp)$coefficients["unexp_busy", "Pr(>|t|)"]
+raw_coef <- coef(m4_raw)["pct_busy"]
+raw_p <- summary(m4_raw)$coefficients["pct_busy", "Pr(>|t|)"]
+unexp_p_cl <- coeftest(m4_unexp, vcov. = vcovCL(m4_unexp, cluster = h4u$gvkey))["unexp_busy", "Pr(>|t|)"]
+```
+
+```{r tab-h4-reg, results='asis'}
+render_stargazer(m4_unexp, m4_raw,
+          dep.var.labels.include = FALSE,
+          dep.var.caption = "12-month market-adjusted return after the meeting",
+          header = FALSE, no.space = TRUE, font.size = "small",
+          table.placement = "H",
+          omit = c("year"),
+          omit.stat = c("f", "ser"),
+          add.lines = list(c("Meeting-year dummies", "Yes", "Yes")),
+          title = "Board busyness and returns after the annual meeting (H4). OLS regressions of the 12-month market-adjusted return (winsorised) on unexpected busyness (column 1) and on raw busyness (column 2).",
+          label = "tab:h4")
+
+unexp_gap <- group5$mean_unexp - group1$mean_unexp
+```
+
+Table \@ref(tab:h4) tests the same relation with a regression that controls for firm size, book-to-market and past returns. The coefficient on unexpected busyness is `r round(unexp_coef, 3)` (p = `r round(unexp_p, 3)`). This means that moving from the average of group 1 to the average of group 5 goes with a 12-month return about `r round(100 * abs(unexp_coef * unexp_gap), 1)` percentage points lower. Raw busyness has no relation to returns (column 2: `r round(raw_coef, 3)`, p = `r round(raw_p, 3)`). With firm-clustered standard errors, the p-value on unexpected busyness is `r round(unexp_p_cl, 3)` (Appendix A).
+
+In short, these tests do not support H4. H4 predicted that returns would move in the same direction as the H2 result on firm value, but the return spread goes the other way: H2 links busier boards to a higher Tobin's Q, while firms with unexpectedly busy boards do slightly worse over the next 12 months. Since the spread is weak, only significant at the 10% level and depends on a few years, there is no convincing evidence that the market underprices board busyness.
+
+\newpage
+
+# Robustness
+
+```{r reg-yearly}
+## Year-by-year regressions for H2 outcomes
+yearly_coef <- function(df, f, label) {
+  df %>%
+    group_by(yr) %>%
+    nest() %>%
+    mutate(
+      reg = map(data, ~ lm(f, data = .)),
+      tidied = map(reg, tidy, conf.int = TRUE)
+    ) %>%
+    select(yr, tidied) %>%
+    unnest(tidied) %>%
+    ungroup() %>%
+    filter(term == "pct_busy") %>%
+    mutate(outcome = label)
+}
+
+f_roa_yr <- paste("roa ~ pct_busy + lag_roa +", ctrl_perf, "+ factor(sic2)")
+f_q_yr <- paste("tobin_q ~ pct_busy + lag_tobin_q + roa +", ctrl_perf, "+ factor(sic2)")
+f_da_yr <- paste("abs_da ~ pct_busy + lag_abs_da +", ctrl_da, "+ factor(sic2)")
+
+yearly <- bind_rows(
+  yearly_coef(mutate(h2p, yr = year), f_roa_yr, "ROA"),
+  yearly_coef(mutate(h2p, yr = year), f_q_yr, "Tobin's Q"),
+  yearly_coef(mutate(h2a, yr = year), f_da_yr, "Abs. discretionary accruals")
+) %>%
+  arrange(outcome, yr)
+
+# Test whether the mean yearly coefficient differs from zero
+yearly_test <- yearly %>%
+  group_by(outcome) %>%
+  nest() %>%
+  mutate(
+    tt = map(data, ~ tidy(t.test(.$estimate))),
+    n = map_dbl(data, nrow)
+  ) %>%
+  select(outcome, tt, n) %>%
+  unnest(tt) %>%
+  ungroup()
+```
+
+```{r fig-yearly, fig.height=3.5, fig.cap="Yearly coefficients on board busyness, with 95% confidence intervals."}
+ggplot(yearly, aes(x = yr, y = estimate)) +
+  geom_hline(yintercept = 0, color = "darkgrey") +
+  geom_point() +
+  geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.3) +
+  facet_wrap(~ outcome, scales = "free_y") +
+  labs(x = "Year of annual meeting", y = "Coefficient on pct_busy")
+```
+
+```{r boot-h2}
+## Bootstrap check (500 resamples) for ROA and Tobin's Q
+set.seed(3112)
+f_boot_roa <- paste("roa ~ pct_busy + lag_roa +", ctrl_perf, "+", dummy_fy)
+f_boot_q <- paste("tobin_q ~ pct_busy + lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy)
+
+boot_h2 <- h2p %>%
+  select(
+    roa, tobin_q, lag_roa, lag_tobin_q, pct_busy, size, leverage, sales_growth,
+    board_size, pct_indep, ceo_chair, avg_tenure, sic2, fyear
+  ) %>%
+  bootstraps(500) %>%
+  mutate(
+    coef_roa = map(splits, ~ tidy(lm(f_boot_roa, data = analysis(.)))),
+    coef_q = map(splits, ~ tidy(lm(f_boot_q, data = analysis(.))))
+  )
+
+boot_coef <- bind_rows(
+  boot_h2 %>% select(id, coef_roa) %>% unnest(coef_roa) %>% mutate(outcome = "ROA"),
+  boot_h2 %>% select(id, coef_q) %>% unnest(coef_q) %>% mutate(outcome = "Tobin's Q")
+) %>%
+  filter(term == "pct_busy")
+
+boot_ci <- boot_coef %>%
+  group_by(outcome) %>%
+  summarize(
+    boot_mean = mean(estimate),
+    p025 = quantile(estimate, 0.025),
+    p975 = quantile(estimate, 0.975),
+    resamples = n()
+  ) %>%
+  ungroup()
+```
+
+```{r fig-boot, fig.height=3.2, fig.cap="Bootstrap distribution of the busyness coefficient (500 resamples)."}
+main_h2 <- bind_rows(
+  tidy(m_roa_l, conf.int = TRUE) %>% mutate(outcome = "ROA"),
+  tidy(m_q_l, conf.int = TRUE) %>% mutate(outcome = "Tobin's Q")
+) %>%
+  filter(term == "pct_busy")
+
+boot_plots <- list()
+for (i in unique(boot_coef$outcome)) {
+  ci_boot <- filter(boot_ci, outcome == i)
+  ci_main <- filter(main_h2, outcome == i)
+  boot_plots[[i]] <-
+    ggplot(filter(boot_coef, outcome == i), aes(x = estimate)) +
+    geom_histogram(bins = 40) +
+    geom_vline(xintercept = ci_main$estimate) +
+    geom_vline(xintercept = c(ci_boot$p025, ci_boot$p975), linetype = 2) +
+    geom_vline(xintercept = c(ci_main$conf.low, ci_main$conf.high), linetype = 3) +
+    ggtitle(i) +
+    labs(x = "Coefficient on pct_busy", y = "Resamples")
+}
+gridExtra::grid.arrange(grobs = boot_plots, ncol = 2)
+```
+
+```{r reg-firm-average}
+## Between-firm check: collapse panel to one average observation per firm
+firm_avg <- h2p %>%
+  group_by(gvkey) %>%
+  summarize(
+    across(
+      c(roa, tobin_q, pct_busy, size, leverage, sales_growth, board_size,
+        pct_indep, ceo_chair, avg_tenure),
+      mean
+    ),
+    sic2 = sic2[1],
+    years = n()
+  ) %>%
+  ungroup()
+
+m_avg_roa <- lm(paste("roa ~ pct_busy +", ctrl_perf, "+ factor(sic2)"), data = firm_avg)
+m_avg_q <- lm(paste("tobin_q ~ pct_busy + roa +", ctrl_perf, "+ factor(sic2)"), data = firm_avg)
+```
+
+```{r robust-all}
+## Collect all robustness checks into one summary table
+rows_main <- bind_rows(
+  coef_row(m_roa_l, "pct_busy", "Main model (H2 table)", "ROA"),
+  coef_row(m_q_l, "pct_busy", "Main model (H2 table)", "Tobin's Q"),
+  coef_row(m_da_l, "pct_busy", "Main model (H2 table)", "Abs. discretionary accruals")
+)
+
+rows_yearly <- yearly_test %>%
+  mutate(
+    check = "Year-by-year regressions",
+    term = "pct_busy",
+    outcome_order = factor(outcome, levels = rows_main$outcome)
+  ) %>%
+  arrange(outcome_order) %>%
+  select(check, outcome, term, estimate, conf.low, conf.high, p.value, n)
+
+rows_boot <- boot_ci %>%
+  mutate(
+    check = "Bootstrap, 500 resamples",
+    term = "pct_busy",
+    estimate = boot_mean,
+    conf.low = p025,
+    conf.high = p975,
+    p.value = NA,
+    n = resamples
+  ) %>%
+  select(check, outcome, term, estimate, conf.low, conf.high, p.value, n)
+
+rows_avg <- bind_rows(
+  coef_row(m_avg_roa, "pct_busy", "Firm averages", "ROA"),
+  coef_row(m_avg_q, "pct_busy", "Firm averages", "Tobin's Q")
+)
+
+# Alternative busyness definitions (1+ seats, 3+ seats, average seats)
+other_measures <- c(
+  pct_busy1 = "Busy = one or more outside seats",
+  pct_busy3 = "Busy = three or more outside seats",
+  avg_seats = "Average outside seats (no cut-off)"
+)
+
+rows_measures <- list()
+for (bm in names(other_measures)) {
+  m_r <- lm(paste("roa ~", bm, "+ lag_roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+  m_q_alt <- lm(paste("tobin_q ~", bm, "+ lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy), data = h2p)
+  m_d <- lm(paste("abs_da ~", bm, "+ lag_abs_da +", ctrl_da, "+", dummy_fy), data = h2a)
+
+  rows_measures[[bm]] <- bind_rows(
+    coef_row(m_r, bm, other_measures[[bm]], "ROA"),
+    coef_row(m_q_alt, bm, other_measures[[bm]], "Tobin's Q"),
+    coef_row(m_d, bm, other_measures[[bm]], "Abs. discretionary accruals")
+  )
+}
+rows_measures <- bind_rows(rows_measures)
+
+# Subperiod split: before 2020 vs. 2020 onwards
+h2p_early <- filter(h2p, year < 2020)
+h2p_late <- filter(h2p, year >= 2020)
+h2a_early <- filter(h2a, year < 2020)
+h2a_late <- filter(h2a, year >= 2020)
+
+lab_early <- paste0("Meetings ", min(panel$year), " to 2019")
+lab_late <- paste0("Meetings 2020 to ", max(panel$year))
+
+m_roa_early <- lm(paste("roa ~ pct_busy + lag_roa +", ctrl_perf, "+", dummy_fy), data = h2p_early)
+m_q_early <- lm(paste("tobin_q ~ pct_busy + lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy), data = h2p_early)
+m_da_early <- lm(paste("abs_da ~ pct_busy + lag_abs_da +", ctrl_da, "+", dummy_fy), data = h2a_early)
+
+m_roa_late <- lm(paste("roa ~ pct_busy + lag_roa +", ctrl_perf, "+", dummy_fy), data = h2p_late)
+m_q_late <- lm(paste("tobin_q ~ pct_busy + lag_tobin_q + roa +", ctrl_perf, "+", dummy_fy), data = h2p_late)
+m_da_late <- lm(paste("abs_da ~ pct_busy + lag_abs_da +", ctrl_da, "+", dummy_fy), data = h2a_late)
+
+rows_periods <- bind_rows(
+  coef_row(m_roa_early, "pct_busy", lab_early, "ROA"),
+  coef_row(m_q_early, "pct_busy", lab_early, "Tobin's Q"),
+  coef_row(m_da_early, "pct_busy", lab_early, "Abs. discretionary accruals"),
+  coef_row(m_roa_late, "pct_busy", lab_late, "ROA"),
+  coef_row(m_q_late, "pct_busy", lab_late, "Tobin's Q"),
+  coef_row(m_da_late, "pct_busy", lab_late, "Abs. discretionary accruals")
+)
+
+tab_robust <- bind_rows(
+  rows_main, rows_yearly, rows_boot, rows_avg,
+  rows_measures, rows_periods
+)
+
+q_p_cl <- coeftest(m_q_l, vcov. = vcovCL(m_q_l, cluster = h2p$gvkey))["pct_busy", "Pr(>|t|)"]
+```
+
+```{r tab-robust}
+kable(tab_robust, format = out_fmt,
+      col.names = c("Check", "Outcome", "Busyness measure", "Estimate",
+                    "95% low", "95% high", "p-value", "N"),
+      booktabs = TRUE, linesep = "", digits = 4,
+      format.args = list(big.mark = ","),
+      caption = "Robustness checks for the busyness coefficient in the H2 models. N is years, resamples or firms where relevant.") %>%
+  style_tbl(latex_options = c("HOLD_position", "scale_down"))
+
+yearly_q <- filter(tab_robust, check == "Year-by-year regressions", outcome == "Tobin's Q")
+yearly_roa <- filter(tab_robust, check == "Year-by-year regressions", outcome == "ROA")
+boot_q <- filter(tab_robust, check == "Bootstrap, 500 resamples", outcome == "Tobin's Q")
+avg_q <- filter(tab_robust, check == "Firm averages", outcome == "Tobin's Q")
+seats_da <- filter(tab_robust, check == "Average outside seats (no cut-off)",
+                   outcome == "Abs. discretionary accruals")
+early_q <- filter(tab_robust, check == lab_early, outcome == "Tobin's Q")
+late_q <- filter(tab_robust, check == lab_late, outcome == "Tobin's Q")
+n_q_pos <- sum(yearly$estimate[yearly$outcome == "Tobin's Q"] > 0)
+```
+
+The same firm appears in our panel up to 18 times, and its board changes slowly from year to year, so normal OLS standard errors may be too small. We therefore run three checks. The year-by-year regressions (Figure \@ref(fig:fig-yearly)) run the H2 models separately for each meeting year and test the average coefficient. The firm-average regression uses one observation per firm. The bootstrap (Figure \@ref(fig:fig-boot)) resamples firm-years 500 times. Appendix A also reports firm-clustered standard errors.
+
+The Tobin's Q result passes most of these checks. The yearly coefficient is positive in `r n_q_pos` of the 18 meeting years, and its average is `r round(yearly_q$estimate, 3)` (p < 0.001), close to the main estimate. The bootstrap 95% interval runs from `r round(boot_q$conf.low, 3)` to `r round(boot_q$conf.high, 3)`, almost the same as the OLS interval, and does not include zero. With firm-clustered standard errors, the p-value is `r round(q_p_cl, 3)` (Appendix A). The firm-average regression is the exception. Its coefficient is larger (`r round(avg_q$estimate, 3)`) because it does not control for last year's Q, which makes it closer to column 3 of Table \@ref(tab:h2), but it is not significant (p = `r round(avg_q$p.value, 3)`). It uses only `r fmt(avg_q$n)` firms and ignores all changes within firms, so it is much less precise.
+
+For ROA, the average yearly coefficient is significant (`r round(yearly_roa$estimate, 4)`, p = `r round(yearly_roa$p.value, 3)`) but very small: moving busyness from the 25th to the 75th percentile changes ROA by only `r round(100 * yearly_roa$estimate * busy_iqr, 2)` percentage points. ROA is not significant in the main model, the bootstrap, the firm averages or with clustered standard errors, so we do not treat this as evidence of higher profits.
+
+The other busyness measures give the same signs, but the results are stronger or weaker. With the one-seat cut-off or the average number of outside seats, the Q coefficient stays positive and significant, and the accruals coefficient becomes negative and significant at the 5% level (`r round(seats_da$estimate, 4)`, p = `r round(seats_da$p.value, 3)`, for average seats). ROA is also positive and significant with the one-seat cut-off. With the three-seat cut-off, Q is no longer significant and only the accruals coefficient is. Every significant coefficient has the sign predicted by the expertise view, not the monitoring view.
+
+Splitting the sample at 2020 gives a similar Q coefficient for meetings before 2020 (`r round(early_q$estimate, 3)`) and from 2020 onwards (`r round(late_q$estimate, 3)`). The later estimate is not significant, mainly because it is based on only `r fmt(late_q$n)` firm-years.
+
+Across Table \@ref(tab:tab-robust), the positive Q result holds in the year-by-year regressions, the bootstrap, with firm-clustered standard errors, for meetings before 2020 and with the looser busyness measures. It is not significant in the firm averages, for meetings from 2020 onwards or with the three-seat cut-off. ROA is significant only in the year-by-year regressions and with the one-seat cut-off, and lower discretionary accruals appear only with the other busyness measures.
+
+\newpage
+
+# Conclusion
+
+## Findings
+
+Board busyness is driven mainly by firm size. Firms that were larger in the previous fiscal year have busier boards, while firms with higher ROA in the previous year have slightly less busy boards. H1a is supported and H1b is not.
+
+Busier boards are not linked to worse outcomes. After controlling for firm size, last year's outcome and board traits, firms with a higher share of busy independent directors have a slightly higher Tobin's Q in the fiscal year ending after the meeting, and their ROA and earnings quality are no different. This supports the expertise view (H2b) on firm value, but only weakly, because the Q result is not significant in the firm averages, for meetings from 2020 onwards or with the three-seat cut-off. The monitoring view (H2a) is not supported.
+
+H3 is not supported. The results are the same when the busy directors also hold full-time executive jobs, and such directors have become rare. H4 is not supported either. Raw busyness does not predict returns, and firms with unexpectedly busy boards earn slightly lower returns, which is the opposite of the H2 direction and significant only at the 10% level.
+
+These results differ from the negative findings of Fich and Shivdasani (2006) and Cashman et al. (2012), and from Field et al.'s (2013) finding that busy boards help least in the most established firms. One possible reason is the period we study. Busyness fell steadily from `r yr_min` to `r yr_max` (Figure \@ref(fig:fig-cutoffs)), so the directors who still hold several seats may be a more carefully chosen group than in earlier samples. Our data cannot test this.
+
+## Implications
+
+Boards choosing directors do not need to avoid candidates with two outside public board seats. In our sample, a higher share of such directors goes with slightly higher firm value and no weaker profits or earnings quality (Section \@ref(results-h2)). Boards should still judge each candidate's time and quality, because directors are not randomly assigned to firms and the Q result is not significant at the three-seat cut-off.
+
+For investors and proxy advisers, our results do not support voting against independent directors simply because they hold two or three outside public board seats. A limit may still make sense at higher levels, but we cannot test this because very few independent directors in our sample hold four or more outside seats (Table \@ref(tab:tab-seats)).
+
+Board busyness is not a useful trading signal. Raw busyness does not predict returns, and the return gap on unexpected busyness is small, changes from year to year and is significant only at the 10% level (Section \@ref(results-h4)).
+
+## Limitations
+
+A main limitation is that our results show associations, not causal effects. Directors choose which boards to join and firms choose their directors, so busyness is not randomly assigned. Measuring busyness at the meeting and controlling for last year's outcome rules out the simplest form of reverse causality, but a director may still join a firm because he or she expects it to do well. Our models also use industry and year dummies rather than firm fixed effects, so stable firm traits that we do not measure, such as reputation, could explain part of the Q result.
+
+In addition, ISS counts only a director's seats on other public company boards. Seats on private and non-profit boards also take time but are not counted. The two-seat cut-off is also a convention, which is why we report other cut-offs and the average number of seats as well.
+
+The H3 test also has little power in the later years. The share of boards with at least one busy executive fell from `r pct(boards_exec_first)` in `r yr_min` to `r pct(boards_exec_last)` in `r yr_max` (Table \@ref(tab:tab-exec)), and the ISS "Executive" label covers jobs with very different time demands.
+
+Finally, the timing is not perfectly clean. For firms with spring meetings and December year-ends, the first few months of the outcome year come before the meeting at which busyness is measured.
+
+## Future research
+
+The most useful extension would be a change in busyness that firms do not choose, such as a new rule limiting the number of seats a director may hold. The HKEX cap that took effect in 2025 could provide such a setting for Hong Kong firms. Following the same directors over time, before and after they take an extra seat, would help separate a director's ability from his or her workload. A fuller measure of time demands, including private and non-profit boards and committee roles, would measure busyness more directly than the number of public seats. Finally, a sample of smaller and younger firms would show whether busy directors matter more where firms need advice more than monitoring, as Field et al. (2013) suggest.
+
+\newpage
+
+# References {-}
+
+Cashman, G. D., Gillan, S. L., and Jun, C. (2012). Going overboard? On busy directors and firm value. *Journal of Banking and Finance*, 36(12), 3248-3259.
+
+China Securities Regulatory Commission (CSRC). (2023). *Measures for the Administration of Independent Directors of Listed Companies* (CSRC Order No. 220). Beijing: CSRC.
+
+Dechow, P. M., Sloan, R. G., and Sweeney, A. P. (1995). Detecting earnings management. *The Accounting Review*, 70(2), 193-225.
+
+Fahlenbrach, R., Low, A., and Stulz, R. M. (2010). Why do firms appoint CEOs as outside directors? *Journal of Financial Economics*, 97(1), 12-32.
+
+Fama, E. F., and Jensen, M. C. (1983). Separation of ownership and control. *Journal of Law and Economics*, 26(2), 301-325.
+
+Fama, E. F., and MacBeth, J. D. (1973). Risk, return, and equilibrium: Empirical tests. *Journal of Political Economy*, 81(3), 607-636.
+
+Ferris, S. P., Jagannathan, M., and Pritchard, A. C. (2003). Too busy to mind the business? Monitoring by directors with multiple board appointments. *Journal of Finance*, 58(3), 1087-1111.
+
+Fich, E. M., and Shivdasani, A. (2006). Are busy boards effective monitors? *Journal of Finance*, 61(2), 689-724.
+
+Field, L., Lowry, M., and Mkrtchyan, A. (2013). Are busy boards detrimental? *Journal of Financial Economics*, 109(1), 63-82.
+
+Financial Reporting Council (FRC). (2024). *UK Corporate Governance Code*. London: FRC.
+
+Hong Kong Exchanges and Clearing Limited (HKEX). (2024, December 19). *Consultation Conclusions: Review of Corporate Governance Code and Related Listing Rules*. Hong Kong: HKEX.
+
+Hribar, P., and Collins, D. W. (2002). Errors in estimating accruals: Implications for empirical research. *Journal of Accounting Research*, 40(1), 105-134.
+
+Jones, J. J. (1991). Earnings management during import relief investigations. *Journal of Accounting Research*, 29(2), 193-228.
+
+Lee, K.-W., and Lok, C.-L. (2020). Busy boards, firm performance and operating risk. *Asian Academy of Management Journal of Accounting and Finance*, 16(2), 1-21.
+
+Monetary Authority of Singapore (MAS). (2018). *Code of Corporate Governance*. Singapore: MAS.
+
+Petersen, M. A. (2009). Estimating standard errors in finance panel data sets: Comparing approaches. *Review of Financial Studies*, 22(1), 435-480.
+
+Ramchandani, A., and Lilge, A. (2025). Busy boards, delegated decision-making, and misreporting. *Journal of Business Finance and Accounting*, 52(3), 1666-1684.
+
+Tonello, M. (2025, July 8). The evolution of overboarding policies. *Harvard Law School Forum on Corporate Governance*. https://corpgov.law.harvard.edu/2025/07/08/the-evolution-of-overboarding-policies/
+
+Yiu, E. (2024a, June 14). Hong Kong plans to limit directors to 6 board seats each to improve corporate governance. *South China Morning Post*. https://www.scmp.com/business/banking-finance/article/3266674/hong-kong-plans-limit-directors-6-board-seats-each-improve-corporate-governance
+
+Yiu, E. (2024b). Hong Kong companies say HKEX is 'micromanaging' in its fix for overboarding, governance. *South China Morning Post*. https://www.scmp.com/business/banking-finance/article/3271658/hong-kong-companies-say-hkex-micromanaging-its-fix-overboarding-governance
+
+**Data sources** (retrieved from WRDS on 27 November 2026)
+
+Center for Research in Security Prices, LLC (CRSP). Monthly Stock File (`crsp.msf`), names file (`crsp.msenames`), monthly index file (`crsp.msi`) and CRSP/Compustat Merged link table (`crsp.ccmxpf_lnkhist`).
+
+Institutional Shareholder Services. ISS Directors data (US), table `risk.rmdirectors`.
+
+S&P Global Market Intelligence. Compustat North America, Fundamentals Annual, table `comp.funda`.
+
+**Software**
+
+::: {#refs}
+:::
+
+\newpage
+
+# (APPENDIX) Appendix {-}
+
+# Firm-clustered standard errors
+
+As discussed in Section \@ref(robustness), OLS standard errors can be too small when the same firm appears in many years (Petersen, 2009). Table \@ref(tab:tab-clustered) therefore reports firm-clustered standard errors, which allow the errors of the same firm to be correlated over time. They are computed with the `vcovCL()` function from the `sandwich` package and shown next to the normal OLS results for the main coefficient of each hypothesis (the coefficients themselves do not change).
+
+```{r tab-clustered}
+# Compare standard OLS and firm-clustered standard errors
+cl_row <- function(model, data, term_name, label) {
+  ols <- tidy(model) %>% filter(term == term_name)
+  vc <- vcovCL(model, cluster = data$gvkey)
+  cl <- coeftest(model, vcov. = vc)
+
+  tibble(
+    Model = label,
+    Term = term_name,
+    Estimate = ols$estimate,
+    se_ols = ols$std.error,
+    p_ols = ols$p.value,
+    se_cl = cl[term_name, "Std. Error"],
+    p_cl = cl[term_name, "Pr(>|t|)"],
+    Firms = n_distinct(data$gvkey)
+  )
+}
+
+tab_cl <- bind_rows(
+  cl_row(m_h1_both, h1, "lag_size", "H1, column 3"),
+  cl_row(m_h1_both, h1, "lag_roa", "H1, column 3"),
+  cl_row(m_roa_l, h2p, "pct_busy", "H2, ROA with lag"),
+  cl_row(m_q_l, h2p, "pct_busy", "H2, Tobin's Q with lag"),
+  cl_row(m_da_l, h2a, "pct_busy", "H2, abs. accruals with lag"),
+  cl_row(m3_roa_s, h2p, "pct_busy:exec_share", "H3, ROA"),
+  cl_row(m3_q_s, h2p, "pct_busy:exec_share", "H3, Tobin's Q"),
+  cl_row(m3_da_s, h2a, "pct_busy:exec_share", "H3, abs. accruals"),
+  cl_row(m3_roa_d, h2p, "pct_busy:any_busy_exec", "H3, ROA"),
+  cl_row(m3_q_d, h2p, "pct_busy:any_busy_exec", "H3, Tobin's Q"),
+  cl_row(m3_da_d, h2a, "pct_busy:any_busy_exec", "H3, abs. accruals"),
+  cl_row(m4_unexp, h4u, "unexp_busy", "H4, regression")
+)
+
+kable(
+  tab_cl, format = out_fmt, booktabs = TRUE, linesep = "", digits = 4,
+  format.args = list(big.mark = ","),
+  col.names = c("Model", "Term", "Estimate", "SE (OLS)", "p (OLS)",
+                "SE (firm-clustered)", "p (firm-clustered)", "Firms"),
+  caption = "OLS and firm-clustered standard errors."
+) %>%
+  style_tbl(latex_options = c("HOLD_position", "scale_down"))
+```
+
+```{r save-poster-inputs, include=FALSE}
+# Export key tables and datasets for the group poster script
+dir.create("results", showWarnings = FALSE)
+
+h1_coef <- bind_rows(
+  coef_row(m_h1_both, "lag_size", "H1, column 3", "pct_busy"),
+  coef_row(m_h1_both, "lag_roa", "H1, column 3", "pct_busy")
+)
+h3_coef <- bind_rows(
+  coef_row(m3_roa_s, "pct_busy:exec_share", "H3, exec_share", "ROA"),
+  coef_row(m3_q_s, "pct_busy:exec_share", "H3, exec_share", "Tobin's Q"),
+  coef_row(m3_da_s, "pct_busy:exec_share", "H3, exec_share", "Abs. discretionary accruals"),
+  coef_row(m3_roa_d, "pct_busy:any_busy_exec", "H3, any_busy_exec", "ROA"),
+  coef_row(m3_q_d, "pct_busy:any_busy_exec", "H3, any_busy_exec", "Tobin's Q"),
+  coef_row(m3_da_d, "pct_busy:any_busy_exec", "H3, any_busy_exec", "Abs. discretionary accruals")
+)
+h4_coef <- coef_row(m4_unexp, "unexp_busy", "H4 regression", "BHAR12")
+
+poster_inputs <- list(
+  n_firm_years = n_base_fy,
+  n_firms = n_base_firms,
+  years = c(yr_min, yr_max),
+  h4_years = range(spread$year),
+  sample_steps = sample_steps,
+  cut_trend = cut_trend,
+  f5_data = f5_data,
+  h1_coef = h1_coef,
+  h2_rows = rows_main,
+  h3_coef = h3_coef,
+  f8_data = f8_data,
+  spread = spread,
+  spread_test = tidy(spread_test),
+  tab_port = tab_port_out,
+  car = car,
+  h4_coef = h4_coef,
+  robust = tab_robust
+)
+saveRDS(poster_inputs, "results/poster_inputs.rds")
+```
