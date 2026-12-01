@@ -1,0 +1,218 @@
+---
+title: "Busy Directors: Who Has Them, Do They Matter, and Does the Market Know?"
+author:
+  - name: "Group 11: Tom Leung (3036076639), Matthew Ng (3036076184), James Li (3036075154)"
+    affil: 1
+affiliation:
+  - num: 1
+    address: ACCT 3112
+column_numbers: 4
+primary_colour: "#1f3b57"
+secondary_colour: "#4a6a8a"
+accent_colour: "#c8102e"
+author_textcol: "#FFFFFF"
+affiliation_textcol: "#FFFFFF"
+output:
+  posterdown::posterdown_html:
+    self_contained: true
+  html_document: default
+  pdf_document: default
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 6,
+  fig.height = 4,
+  out.width = "100%",
+  fig.align = "center",
+  dpi = 200
+)
+theme_set(theme_bw(base_size = 14))
+
+# Results saved by the report (knit the report first)
+res <- readRDS("results/poster_inputs.rds")
+
+# Formatting helpers for numbers in the text
+fmt <- function(x, digits = 0) {
+  format(round(x, digits), big.mark = ",", nsmall = digits)
+}
+pct <- function(x) {
+  paste0(round(100 * x), "%")
+}
+
+# Numbers used in the text
+size_groups <- filter(res$f5_data, trait == "Size, previous fiscal year")
+busy_smallest <- size_groups$mean_busy[size_groups$group == 1]
+busy_largest <- size_groups$mean_busy[size_groups$group == 5]
+
+size_row <- filter(res$h1_coef, term == "lag_size")
+roa_row <- filter(res$h1_coef, term == "lag_roa")
+q_row <- filter(res$h2_rows, outcome == "Tobin's Q")
+
+spread_mean <- mean(res$spread$spread)
+best_year <- res$spread$year[which.max(res$spread$spread)]
+```
+
+```{css, echo=FALSE}
+/* Keep the coloured title bar and headings when printing to PDF */
+* { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+```
+
+# Introduction
+
+One view is that directors with many board seats are too stretched to monitor management (Fich and Shivdasani, 2006). Another is that they hold more seats because boards value their experience (Ferris et al., 2003; Field et al., 2013). We test which firms have busy boards (H1), whether busy boards perform differently (H2), whether busy executives matter (H3) and whether the market prices busyness (H4).
+
+# Data
+
+ISS Directors, Compustat and CRSP (WRDS): S&P 1500 firms, meetings 2007 to 2024, no financials or utilities, **`r fmt(res$n_firm_years)` firm-years from `r fmt(res$n_firms)` firms**. A director is **busy** with two or more outside public board seats. **Board busyness** is the share of independent directors who are busy.
+
+# H1: Who has busy boards?
+
+<u>**Methodology**</u>
+
+Board busyness on last year's size, ROA and leverage, board size, and industry and year dummies.
+
+<u>**Results**</u>
+
+The busy share rises from `r pct(busy_smallest)` in the smallest fifth of firms to `r pct(busy_largest)` in the largest (`r round(size_row$estimate, 3)`, p < 0.001): **H1a supported**. Higher past ROA goes with a slightly lower busy share (`r round(roa_row$estimate, 3)`): **H1b not supported**.
+
+```{r poster-h1, fig.height=3}
+# Mean busy share by size group and ROA group
+ggplot(res$f5_data, aes(x = factor(group), y = mean_busy)) +
+  geom_point(size = 2.5) +
+  geom_errorbar(aes(ymin = mean_busy - 1.96 * se, ymax = mean_busy + 1.96 * se), width = 0.2) +
+  facet_wrap(~ trait) +
+  labs(x = "Group within year (1 = lowest)", y = "Mean busy share")
+```
+
+# H2: Performance {.mybreak}
+
+<u>**Methodology**</u>
+
+ROA, Tobin's Q and absolute discretionary accruals (modified Jones model; Dechow et al., 1995) in the year after the meeting on board busyness, with firm and board controls and last year's outcome.
+
+```{r poster-h2}
+# Main H2 coefficients on board busyness
+res$h2_rows %>%
+  mutate(
+    Outcome = outcome,
+    Coefficient = round(estimate, 3),
+    `p-value` = round(p.value, 3),
+    `Firm-years` = fmt(n)
+  ) %>%
+  select(Outcome, Coefficient, `p-value`, `Firm-years`) %>%
+  kable(format = "html", align = "lrrr") %>%
+  kable_styling(full_width = TRUE)
+```
+
+<u>**Results**</u>
+
+Busier boards do not perform worse. They have a **slightly higher Tobin's Q** (`r round(q_row$estimate, 3)`, p = `r round(q_row$p.value, 3)`), with similar ROA and earnings quality: **H2a not supported, H2b partly supported**.
+
+# H3: Busy executives
+
+<u>**Methodology**</u>
+
+H2 models with busyness interacted with busy executive directors, who have the least spare time.
+
+```{r poster-h3, fig.height=3.4}
+# Predicted ROA and Tobin's Q with and without a busy executive
+ggplot(res$f8_data, aes(x = pct_busy, y = fit, linetype = board)) +
+  geom_ribbon(aes(ymin = lwr, ymax = upr, group = board), alpha = 0.15) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ outcome, scales = "free_y") +
+  labs(x = "Share of busy independent directors", y = "Predicted value", linetype = "") +
+  theme(legend.position = "bottom")
+```
+
+<u>**Results**</u>
+
+The lines are almost the same and none of the six interactions is significant: **H3 not supported**.
+
+# H4: Market pricing {.mybreak}
+
+<u>**Methodology**</u>
+
+Each year, firms are sorted into five groups by **unexpected busyness** (the part not explained by the H1 model, fitted on earlier years only). We compare 12-month market-adjusted returns after meetings in 2008 to 2023.
+
+```{r poster-h4, fig.height=3.2}
+# Yearly return difference between group 1 and group 5
+ggplot(res$spread, aes(x = year, y = spread)) +
+  geom_col(fill = "#4a6a8a") +
+  geom_hline(yintercept = 0, color = "darkgrey") +
+  geom_hline(yintercept = spread_mean, linetype = 2) +
+  scale_x_continuous(breaks = res$spread$year) +
+  labs(x = "Year of annual meeting", y = "Group 1 minus group 5") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
+```
+
+<u>**Results**</u>
+
+Group 1 (least unexpectedly busy) beat group 5 by **`r round(100 * spread_mean, 1)` percentage points a year** (p = `r round(res$spread_test$p.value, 3)`), only significant at 10% and mainly from a few years, especially `r best_year`. The regression agrees (`r round(res$h4_coef$estimate, 3)`, p = `r round(res$h4_coef$p.value, 3)`): **H4 not supported**.
+
+# Robustness (Tobin's Q)
+
+```{r poster-robust}
+# Tobin's Q coefficient under different checks
+rob_labels <- tibble(
+  check = c(
+    "Main model (H2 table)", "Year-by-year regressions", "Bootstrap, 500 resamples",
+    "Firm averages", "Busy = three or more outside seats",
+    "Meetings 2007 to 2019", "Meetings 2020 to 2024"
+  ),
+  Check = c(
+    "Main model", "Year by year", "Bootstrap (500)", "Firm averages",
+    "Three or more seats", "Meetings to 2019", "Meetings from 2020"
+  )
+)
+
+rob_labels %>%
+  left_join(filter(res$robust, outcome == "Tobin's Q"), by = "check") %>%
+  mutate(
+    Estimate = round(estimate, 3),
+    `p-value` = case_when(
+      is.na(p.value) ~ "",
+      p.value < 0.001 ~ "< 0.001",
+      TRUE ~ as.character(round(p.value, 3))
+    )
+  ) %>%
+  select(Check, Estimate, `p-value`) %>%
+  kable(format = "html", align = "lrr") %>%
+  kable_styling(full_width = TRUE)
+```
+
+Q is positive in every check, but not significant for firm averages, meetings from 2020 or three seats, so the result is not very strong.
+
+# Conclusion {.mybreak}
+
+1. **Who:** busy directors mostly sit on the boards of large firms, not firms with higher past profits.
+2. **Performance:** busier boards have slightly higher firm value and no weaker profits or earnings quality.
+3. **Executives:** the results are the same when busy directors are full-time executives.
+4. **Market:** we find no evidence that the market misprices busyness.
+
+# Policy Implications
+
+1. **Seat limits:** our results do not support voting against independent directors just because they hold two or three outside seats.
+2. **Board choice:** boards should still check whether each candidate has enough time, since our results are not very strong.
+
+**Limitations:** associations, not cause and effect; private and non-profit seats are not counted; few busy executives in later years.
+
+# References
+
+Dechow, P. M., Sloan, R. G., and Sweeney, A. P. (1995). Detecting earnings management. *The Accounting Review*, 70(2), 193-225.
+
+Ferris, S. P., Jagannathan, M., and Pritchard, A. C. (2003). Too busy to mind the business? *Journal of Finance*, 58(3), 1087-1111.
+
+Fich, E. M., and Shivdasani, A. (2006). Are busy boards effective monitors? *Journal of Finance*, 61(2), 689-724.
+
+Field, L., Lowry, M., and Mkrtchyan, A. (2013). Are busy boards detrimental? *Journal of Financial Economics*, 109(1), 63-82.
+
+Data: ISS Directors, Compustat and CRSP, via Wharton Research Data Services.
